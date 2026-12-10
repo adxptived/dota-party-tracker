@@ -51,6 +51,15 @@ class Chat:
 
 
 @dataclass
+class UserSettings:
+    user_id: int
+    notify_steam: bool = True
+    notify_games: bool = True
+    prefer_text: bool = False
+    updated_ts: int = 0
+
+
+@dataclass
 class Player:
     id: int
     chat_id: int
@@ -138,6 +147,40 @@ class Storage:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")  # в WAL безопасно и заметно быстрее записи
         return conn
+
+    # --- user settings and audit ---------------------------------------
+
+    def get_or_create_user_settings(self, user_id: int) -> UserSettings:
+        now = int(time.time())
+        with self._conn() as conn:
+            conn.execute("INSERT OR IGNORE INTO user_settings (user_id, updated_ts) VALUES (?, ?)", (user_id, now))
+            row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+        return UserSettings(row["user_id"], bool(row["notify_steam"]), bool(row["notify_games"]),
+                            bool(row["prefer_text"]), row["updated_ts"])
+
+    def set_user_setting(self, user_id: int, field: str, enabled: bool) -> UserSettings:
+        assert field in {"notify_steam", "notify_games", "prefer_text"}
+        self.get_or_create_user_settings(user_id)
+        with self._conn() as conn:
+            conn.execute(f"UPDATE user_settings SET {field} = ?, updated_ts = ? WHERE user_id = ?",
+                         (1 if enabled else 0, int(time.time()), user_id))
+        return self.get_or_create_user_settings(user_id)
+
+    def record_action(self, action: str, *, chat_id: Optional[int] = None, actor_user_id: Optional[int] = None,
+                      actor_name: Optional[str] = None, target_type: Optional[str] = None,
+                      target_id: Optional[str] = None, before=None, after=None, metadata=None) -> None:
+        with self._conn() as conn:
+            conn.execute("""INSERT INTO audit_events
+                (ts, chat_id, actor_user_id, actor_name, action, target_type, target_id, before_json, after_json, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (int(time.time()), chat_id, actor_user_id, actor_name, action, target_type, target_id,
+                 json.dumps(before, ensure_ascii=False, default=str) if before is not None else None,
+                 json.dumps(after, ensure_ascii=False, default=str) if after is not None else None,
+                 json.dumps(metadata, ensure_ascii=False, default=str) if metadata is not None else None))
+
+    def list_audit_events(self, limit: int = 30) -> list[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute("SELECT * FROM audit_events ORDER BY id DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
 
     # --- chats ----------------------------------------------------------
 
@@ -1219,6 +1262,20 @@ class Storage:
                 self._remember_matches(account_id, cached)
         _, rows, starts = cached
         return list(rows) if since_ts is None else rows[bisect_left(starts, since_ts):]
+
+    def get_chat_matches(self, chat_id: int, since_ts: Optional[int] = None, limit: int = 10, offset: int = 0) -> list[dict]:
+        """Уникальные матчи участников чата, от новых к старым."""
+        query = """SELECT m.*, GROUP_CONCAT(p.display_name, ', ') AS players
+                   FROM matches m JOIN players p ON p.account_id = m.account_id
+                   WHERE p.chat_id = ?"""
+        params: list = [chat_id]
+        if since_ts is not None:
+            query += " AND m.start_time >= ?"
+            params.append(since_ts)
+        query += " GROUP BY m.match_id ORDER BY m.start_time DESC, m.match_id DESC LIMIT ? OFFSET ?"
+        params.extend((max(1, min(limit, 50)), max(0, offset)))
+        with self._conn() as conn:
+            return [dict(row) for row in conn.execute(query, params).fetchall()]
 
     # --- билды игроков по матчам ---------------------------------------------------------------------------
 

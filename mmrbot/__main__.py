@@ -60,6 +60,7 @@ async def main() -> None:
     dp["od"] = od
     dp["stratz"] = stratz
     dp["inline_cache_chat"] = config.inline_cache_chat
+    dp["owner_user_ids"] = config.owner_user_ids
     gate = ChatGateMiddleware(config.allowed_chats, storage)
     dp.message.outer_middleware(gate)
     dp.callback_query.outer_middleware(gate)

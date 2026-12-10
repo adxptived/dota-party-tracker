@@ -36,8 +36,9 @@ CATEGORIES = {
         [("🏆 Сезон", "season"), ("🏛 Зал славы", "hall")],
     ]),
     "party": ("👥 Пати", [
-        [("🎮 Позвать играть", "go"), ("✖️ Отметить ×2", "double")],
+        [("🎮 Позвать играть", "go")],
         [("👥 Состав", "list"), ("➕ Добавить игрока", "add")],
+        [("📚 История чата", "chatmatches")],
         [("✏️ Задать MMR", "setmmr"), ("🗑️ Удалить игрока", "remove")],
         [("🙋 Это я", "me"), ("🩺 Состояние бота", "status")],
     ]),
@@ -137,6 +138,27 @@ def nav_row() -> list[InlineKeyboardButton]:
 
 def nav_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[nav_row()])
+
+
+def profile_menu(settings) -> InlineKeyboardMarkup:
+    def btn(text, data):
+        return InlineKeyboardButton(text=text, callback_data=data)
+    rows = [
+        [btn(f"🔔 Смена Steam-авы: {'вкл' if settings.notify_steam else 'выкл'}", "pr:steam")],
+        [btn(f"🎮 Новые матчи: {'вкл' if settings.notify_games else 'выкл'}", "pr:games")],
+        [btn(f"🖼 Отчёты: {'текстом' if settings.prefer_text else 'картинками'}", "pr:images")],
+        [btn("✖️ Закрыть", "x:close")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Состояние", callback_data="ad:status"),
+         InlineKeyboardButton(text="🧾 Логи", callback_data="ad:logs")],
+        [InlineKeyboardButton(text="👥 Чаты", callback_data="ad:chats")],
+        [InlineKeyboardButton(text="✖️ Закрыть", callback_data="x:close")],
+    ])
 
 
 def main_menu() -> InlineKeyboardMarkup:

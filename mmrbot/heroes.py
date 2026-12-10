@@ -131,6 +131,7 @@ HERO_NAMES: dict[int, str] = {
     138: "Muerta",
     145: "Kez",
     155: "Largo",
+    163: "Bex & Bogg",
 }
 
 # Внутренние имена (npc_dota_hero_<slug>) — по ним Steam CDN отдаёт иконки. Часто не совпадают с названием:
@@ -157,7 +158,7 @@ HERO_SLUGS: dict[int, str] = {
     107: "earth_spirit", 108: "abyssal_underlord", 109: "terrorblade", 110: "phoenix", 111: "oracle",
     112: "winter_wyvern", 113: "arc_warden", 114: "monkey_king", 119: "dark_willow", 120: "pangolier",
     121: "grimstroke", 123: "hoodwink", 126: "void_spirit", 128: "snapfire", 129: "mars", 131: "ringmaster",
-    135: "dawnbreaker", 136: "marci", 137: "primal_beast", 138: "muerta", 145: "kez", 155: "largo",
+    135: "dawnbreaker", 136: "marci", 137: "primal_beast", 138: "muerta", 145: "kez", 155: "largo", 163: "bex_bogg",
 }
 _SLUG_PREFIX = "npc_dota_hero_"
 

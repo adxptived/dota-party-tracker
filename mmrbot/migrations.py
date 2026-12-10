@@ -501,6 +501,32 @@ def _m014_plus_xp(conn: sqlite3.Connection) -> None:
     )
 
 
+# --- 16: пользовательские настройки и аудит -----------------------------------------------------------------------
+
+def _m016_user_settings_audit(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE user_settings (
+        user_id INTEGER PRIMARY KEY,
+        notify_steam INTEGER NOT NULL DEFAULT 1,
+        notify_games INTEGER NOT NULL DEFAULT 1,
+        prefer_text INTEGER NOT NULL DEFAULT 0,
+        updated_ts INTEGER NOT NULL
+    )""")
+    conn.execute("""CREATE TABLE audit_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        chat_id INTEGER,
+        actor_user_id INTEGER,
+        actor_name TEXT,
+        action TEXT NOT NULL,
+        target_type TEXT,
+        target_id TEXT,
+        before_json TEXT,
+        after_json TEXT,
+        metadata_json TEXT
+    )""")
+    conn.execute("CREATE INDEX idx_audit_events_ts ON audit_events(ts DESC)")
+
+
 # --- 15: оценка опыта Dota Plus ---------------------------------------------------------------------------------
 
 # Опыт героя из последней прошлой игры этого аккаунта на этом же герое, где Stratz прислал точное значение.
@@ -541,6 +567,7 @@ MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (13, _m013_match_builds),
     (14, _m014_plus_xp),
     (15, _m015_plus_estimate),
+    (16, _m016_user_settings_audit),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

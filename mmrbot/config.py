@@ -27,6 +27,7 @@ class Config:
     default_mmr_step: int = DEFAULT_MMR_STEP
     default_tz: str = DEFAULT_TZ
     allowed_chats: frozenset = field(default_factory=frozenset)  # пусто — бот отвечает всем
+    owner_user_ids: frozenset = field(default_factory=frozenset)  # глобальные администраторы бота
     max_players: int = 16  # игроков на чат: каждый — это запросы к OpenDota из общего лимита
     command_refresh_wait: float = 4.0  # сек: команда ждёт обновление игроков не дольше, дальше — ответ из БД
     opendota_proxy: Optional[str] = None  # прокси только для OpenDota (socks5h://… или http://…); в нём может быть пароль
@@ -57,6 +58,19 @@ def _chat_ids(raw: str) -> frozenset:
 def _tz_env(name: str, default: str) -> str:
     value = (os.getenv(name) or "").strip() or default
     return RENAMED.get(value, value) if is_valid(value) else default
+
+
+def _user_ids(raw: str) -> frozenset:
+    result = set()
+    for token in (raw or "").replace(";", ",").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            result.add(int(token))
+        except ValueError:
+            raise RuntimeError(f"OWNER_USER_IDS: «{token}» — не числовой Telegram ID.") from None
+    return frozenset(result)
 
 
 def _chat_id_env(name: str) -> Optional[int]:
@@ -127,6 +141,7 @@ def load_config() -> Config:
         default_mmr_step=min(200, max(1, _int_env("DEFAULT_MMR_STEP", DEFAULT_MMR_STEP))),
         default_tz=_tz_env("DEFAULT_TZ", DEFAULT_TZ),
         allowed_chats=_chat_ids(os.getenv("ALLOWED_CHATS", "")),
+        owner_user_ids=_user_ids(os.getenv("OWNER_USER_IDS", "1218180988")),
         max_players=max(1, _int_env("MAX_PLAYERS", 16)),
         command_refresh_wait=_float_env("COMMAND_REFRESH_WAIT", 4.0),
         opendota_proxy=_proxy_env("OPENDOTA_PROXY"),

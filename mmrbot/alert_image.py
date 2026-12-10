@@ -207,9 +207,11 @@ def _summary_cells(event: dict, tz: str) -> list:
     if score:
         label = "Radiant : Dire" if score["mixed"] else "Счёт"
         cells.append((label, f"{score['left']} : {score['right']}"))
+        if event.get("duration"):
+            cells.append(("Длительность", clock(event["duration"])))
         if score["lead"] is not None and not score["mixed"]:
-            cells.append(("Золото", gold_lead(score["lead"]), cards.delta_color(score["lead"])))
-    if event.get("duration"):
+            cells.append(("Перевес", gold_lead(score["lead"]), cards.delta_color(score["lead"])))
+    elif event.get("duration"):
         cells.append(("Длительность", clock(event["duration"])))
     if event.get("start_time"):
         cells.append(("Начало", fmt_local(event["start_time"], tz, "%d.%m %H:%M")))

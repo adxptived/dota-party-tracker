@@ -61,7 +61,7 @@ def parse_mmr_value(text: str) -> int:
     """Ответ на подсказку кнопки «Задать MMR»: одно число в допустимом диапазоне."""
     token = (text or "").strip()
     if not _is_int(token):
-        raise ValueError("Нужно одно число, например 5300.")
+        raise ValueError("Введите MMR целым числом от 0 до 20000.")
     return _validate_mmr(int(token))
 
 
