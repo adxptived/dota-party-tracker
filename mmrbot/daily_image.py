@@ -15,7 +15,7 @@ from typing import Optional
 
 from mmrbot import cards
 from mmrbot.cards import ACCENT, BG, EDGE, FG, GOLD, LOSS, MUTED, PAD, PANEL, PANEL_HI, WIDTH, WIN, clean, draw_text, mix
-from mmrbot.alert_image import _item_icon, _neutral_icon, clock
+from mmrbot.alert_image import _has_bear, _item_icon, _neutral_icon, _positive_int, _slots, clock
 from mmrbot.heroes import hero_name
 from mmrbot.stats_image import HERO_H, HERO_W, _draw_records, _draw_tiles
 from mmrbot.upgrade_icons import paste_upgrade
@@ -33,6 +33,7 @@ SPARK_X0, SPARK_X1 = 900, 1090
 HERO_X = WIDTH - PAD - 24 - HERO_W
 LANE_H, LANE_GAP = 30, 10
 LANE_LABEL_W = 220
+LANE_X, RIGHT = PAD + 24 + LANE_LABEL_W, WIDTH - PAD - 24
 BEST_TOP_H, BEST_BUILD_H = 210, 96
 BEST_ITEM_W, BEST_ITEM_H, BEST_ITEM_GAP = 64, 48, 8
 BEST_UPGRADE = 48
@@ -41,7 +42,16 @@ MAX_LANES = 8  # дорожек на таймлайне: больше — кар
 
 def _has_build(best: Optional[dict]) -> bool:
     build = (best or {}).get("build") or {}
-    return bool(build.get("items") or build.get("neutral_item") or build.get("shard") or build.get("scepter"))
+    return bool(any(item for item, _ in _slots(build)) or _positive_int(build.get("neutral_item"))
+                or build.get("shard") or build.get("scepter") or _has_bear(build))
+
+
+def _best_height(best: dict) -> tuple[int, int]:
+    stats = best.get("stats") or []
+    # Обычно это две строки, но при наличии лечения и времени бывает и седьмая ячейка.
+    top = BEST_TOP_H + max(0, (len(stats) + 2) // 3 - 2) * 68
+    rows = int(_has_build(best)) + int(_has_bear(best.get("build") or {}))
+    return top, top + rows * BEST_BUILD_H
 
 
 def render_daily_image(
@@ -51,12 +61,14 @@ def render_daily_image(
     отсутствующие рисуются заглушками."""
     icons, avatars, item_icons = icons or {}, avatars or {}, item_icons or {}
     rows, tiles = view.get("rows") or [], view.get("tiles") or []
-    lanes = (view.get("timeline") or {}).get("lanes") or []
+    timeline = view.get("timeline") or {}
+    since, until = cards.finite(timeline.get("since")), cards.finite(timeline.get("until"))
+    lanes = (timeline.get("lanes") or []) if since is not None and until is not None and until > since else []
     records, best = view.get("records") or [], view.get("best_game")
     played = sum(1 for r in rows if r.get("games"))
     estimate = (PAD + BANNER_H + 40 + 150 + HEAD_ROW_H + played * (ROW_H + ROW_GAP) + (len(rows) - played) * (IDLE_H + ROW_GAP)
                 + 120 + len(lanes[:MAX_LANES]) * (LANE_H + LANE_GAP) + 36 + ((len(records) + 2) // 3) * 112
-                + ((80 + BEST_TOP_H + (BEST_BUILD_H if _has_build(best) else 0)) if best else 0) + 160)
+                + ((80 + _best_height(best)[1]) if best else 0) + 160)
     canvas = cards.Canvas(estimate)
     img, draw = canvas.img, canvas.draw
 
@@ -82,23 +94,27 @@ def render_daily_image(
 def _draw_best_game(img, draw, y: int, best: dict, icons: dict, item_icons: dict) -> int:
     """Лучшая игра суток: герой, игрок, крупные K/D/A и KDA, плитки показателей, ниже — билд (если известен)."""
     build = best.get("build") or {}
-    height = BEST_TOP_H + (BEST_BUILD_H if _has_build(best) else 0)
+    top_h, height = _best_height(best)
     won = best.get("won")
-    accent = WIN if won else LOSS
+    accent = (WIN if won else LOSS) if won is not None else ACCENT
     cards.gradient_panel(img, (PAD, y, WIDTH - PAD, y + height), mix(PANEL, accent, 0.22), PANEL, radius=cards.R_CARD, outline=EDGE)
     draw_text(draw, (PAD + 28, y + 32), "ЛУЧШАЯ ИГРА СУТОК", 20, ACCENT, bold=True, anchor="lm")
-    cards.pill(img, draw, WIDTH - PAD - 28, y + 32, "ПОБЕДА" if won else "ПОРАЖЕНИЕ", BG, accent, size=18, pad=14, align="right")
+    if won is not None:
+        cards.pill(img, draw, WIDTH - PAD - 28, y + 32, "ПОБЕДА" if won else "ПОРАЖЕНИЕ", BG, accent,
+                   size=18, pad=14, align="right")
 
     hero_id = best.get("hero_id")
     cards.paste(img, cards.hero_icon(icons.get(hero_id), hero_id, 160, 90, 10), PAD + 28, y + 62)
-    cards.hero_badges(img, draw, PAD + 28, y + 62, 160, 90, best.get("level"), best.get("plus_xp"))
+    cards.portrait_levels(img, draw, PAD + 28, y + 62, 160, 90, best.get("level"), best.get("plus_xp"))
     tx = PAD + 28 + 160 + 24
-    draw_text(draw, (tx, y + 80), clean(best.get("player")), 32, FG, bold=True, anchor="lm", max_w=330)
+    draw_text(draw, (tx, y + 80), clean(best.get("player")), 32, FG, bold=True, anchor="lm", max_w=330, shrink=22)
     draw_text(draw, (tx, y + 112), clean(hero_name(hero_id)), 22, MUTED, anchor="lm", max_w=330)
-    cards.kda(draw, tx + 112, y + 160, best.get("kills"), best.get("deaths"), best.get("assists"), 44)
-    draw_text(draw, (tx + 360, y + 160), f"KDA {clean(best.get('kda'))}", 26, GOLD, bold=True, anchor="rm")
+    score_w = cards.kda(draw, tx + 112, y + 160, best.get("kills"), best.get("deaths"), best.get("assists"), 44)
+    if best.get("kda") is not None:
+        draw_text(draw, (tx + 360, y + 160), f"KDA {clean(best['kda'])}", 26, GOLD, bold=True,
+                  anchor="rm", max_w=236 - score_w / 2, shrink=18)
 
-    stats = (best.get("stats") or [])[:6]
+    stats = best.get("stats") or []
     gx0, gx1 = PAD + 28 + 160 + 24 + 400, WIDTH - PAD - 28
     col_w = (gx1 - gx0) / 3
     for i, stat in enumerate(stats):
@@ -108,27 +124,37 @@ def _draw_best_game(img, draw, y: int, best: dict, icons: dict, item_icons: dict
         draw_text(draw, (cx, cy + 28), clean(stat.get("value")), 28, FG, bold=True, anchor="lm", max_w=col_w - 10)
 
     if _has_build(best):
-        by = y + BEST_TOP_H - 6
+        by = y + top_h - 6
         draw.line([(PAD + 28, by), (WIDTH - PAD - 28, by)], fill=mix(PANEL_HI, MUTED, 0.3), width=1)
-        _draw_best_build(img, draw, PAD + 28, by + 14, build, item_icons)
+        x = PAD + 28
+        if _has_bear(build):
+            for i, (prefix, label) in enumerate((("", "ГЕРОЙ"), ("bear_", "МЕДВЕДЬ"))):
+                top = by + 14 + i * BEST_BUILD_H
+                draw_text(draw, (x, top + BEST_ITEM_H / 2), label, 16, MUTED, bold=True, anchor="lm")
+                _draw_best_build(img, draw, x + 112, top, build, item_icons, prefix)
+        else:
+            _draw_best_build(img, draw, x, by + 14, build, item_icons)
     return y + height + 14
 
 
-def _draw_best_build(img, draw, x: float, top: float, build: dict, item_icons: dict) -> None:
+def _draw_best_build(img, draw, x: float, top: float, build: dict, item_icons: dict, prefix: str = "") -> None:
     """Ряд билда: предметы с временами покупки, нейтралка, затем иконки шарда и скипетра (с временем)."""
-    times = build.get("item_times") if isinstance(build.get("item_times"), list) else []
-    ids = [i for i in build.get("items") or [] if isinstance(i, int) and not isinstance(i, bool) and i]
-    for i, item_id in enumerate(ids):
-        cards.paste(img, _item_icon(item_icons.get(item_id), BEST_ITEM_W, BEST_ITEM_H, 6), x, top)
-        when = clock(times[i]) if i < len(times) else ""
-        if when:
-            draw_text(draw, (x + BEST_ITEM_W / 2, top + BEST_ITEM_H + 14), when, 16, cards.TIME_COLOR, anchor="mm", track=False)
+    for item_id, when in _slots(build, prefix):
+        if item_id:
+            cards.paste(img, _item_icon(item_icons.get(item_id), BEST_ITEM_W, BEST_ITEM_H, 6), x, top)
+            if when:
+                draw_text(draw, (x + BEST_ITEM_W / 2, top + BEST_ITEM_H + 14), when, 16, cards.TIME_COLOR,
+                          anchor="mm", track=False)
+        else:
+            cards.panel(img, (x, top, x + BEST_ITEM_W, top + BEST_ITEM_H), PANEL_HI, radius=6)
         x += BEST_ITEM_W + BEST_ITEM_GAP
-    neutral = build.get("neutral_item")
-    if isinstance(neutral, int) and not isinstance(neutral, bool) and neutral:
+    neutral = build.get("bear_neutral" if prefix else "neutral_item")
+    if _positive_int(neutral):
         x += 12
         cards.paste(img, _neutral_icon(item_icons.get(neutral), BEST_ITEM_H), x, top)  # нейтралка — кружком, как в игре
         x += BEST_ITEM_H + BEST_ITEM_GAP
+    if prefix:
+        return
     x += 16
     for key, label, color in (("shard", "Ш", ACCENT), ("scepter", "С", GOLD)):
         if not build.get(key):
@@ -139,7 +165,7 @@ def _draw_best_build(img, draw, x: float, top: float, build: dict, item_icons: d
         when = clock(build.get(f"{key}_time"))
         if when:
             draw_text(draw, (x + width / 2, top + BEST_ITEM_H + 14), when, 16, cards.TIME_COLOR, anchor="mm", track=False)
-        x += width + 14
+        x += max(width, cards.text_width(when, 16) if when else 0) + 14
 
 
 def _draw_banner(img, draw, y: int, view: dict) -> int:
@@ -199,10 +225,14 @@ def _draw_row(img, draw, y: int, place: int, row: dict, icons: dict, avatars: di
         shown = min(cards.text_width(name, 28, True), name_w)
         cards.pill(img, draw, NAME_X + shown + 12, mid - 16, "ЛИДЕР", BG, GOLD, size=16, pad=10)
     cards.paste(img, cards.rank_badge(row.get("rank_tier"), 32), NAME_X, mid + 2)
-    draw_text(draw, (NAME_X + 42, mid + 18), clean(row.get("rank_text")), 20, MUTED, anchor="lm", max_w=NAME_MAX_W - 42)
+    # Длинное звание и подпись игр / KDA делят одну строку: не даём правой подписи наехать на ранг.
+    sub = clean(row.get("sub"))
+    rank_room = min(NAME_MAX_W, BIG_RIGHT - min(250, cards.text_width(sub, 20)) - 12 - NAME_X)
+    draw_text(draw, (NAME_X + 42, mid + 18), clean(row.get("rank_text")), 20, MUTED, anchor="lm",
+              max_w=rank_room - 42, shrink=16)
 
     cards.value_text(draw, (BIG_RIGHT, mid - 13), row.get("big"), 38, row.get("big_color") or FG)
-    draw_text(draw, (BIG_RIGHT, mid + 22), clean(row.get("sub")), 20, MUTED, anchor="rm", max_w=250)
+    draw_text(draw, (BIG_RIGHT, mid + 22), sub, 20, MUTED, anchor="rm", max_w=250, shrink=16)
 
     wins, losses = row.get("wins") or 0, row.get("losses") or 0
     games = wins + losses
@@ -210,8 +240,8 @@ def _draw_row(img, draw, y: int, place: int, row: dict, icons: dict, avatars: di
     cards.winrate_bar(img, (WL_X, mid + 12, WL_X + BAR_W, mid + 22), wins, losses)
     draw_text(draw, (WL_X + BAR_W + 10, mid + 16), f"{round(wins * 100 / games)}%" if games else "", 20, MUTED, anchor="lm")
 
-    series = list(row.get("series") or [])
-    if series:
+    series = [v for v in row.get("series") or [] if cards.finite(v) is not None]
+    if len(series) >= 2:
         color = row.get("big_color") if row.get("big_color") not in (None, MUTED) else ACCENT
         cards.sparkline(img, (SPARK_X0, mid - 34, SPARK_X1, mid + 34), series, color=color)
 
@@ -237,6 +267,18 @@ def _draw_idle_row(img, draw, y: int, row: dict, avatars: dict) -> None:
     draw_text(draw, (WL_X + 200, mid), clean(row.get("sub")) or "не играл", 22, MUTED, anchor="lm")
 
 
+def _game_span(start, end, since: float, until: float) -> Optional[tuple[float, float]]:
+    """Пересечение с окном: короткий матч у правой границы расширяем влево, а не за край."""
+    if cards.finite(start) is None or cards.finite(end) is None or until <= since:
+        return None
+    if end <= start or start >= until or end <= since:
+        return None
+    scale = (RIGHT - LANE_X) / (until - since)
+    left = LANE_X + (max(start, since) - since) * scale
+    right = LANE_X + (min(end, until) - since) * scale
+    return min(left, RIGHT - 8), min(RIGHT, max(left + 8, right - 1))
+
+
 def _draw_timeline(img, draw, y: int, timeline: dict, avatars: dict) -> int:
     """Таймлайн суток: по дорожке на игрока, цветные отрезки — игры (зелёный — победа, красный — поражение)."""
     lanes = timeline["lanes"][:MAX_LANES]
@@ -253,7 +295,7 @@ def _draw_timeline(img, draw, y: int, timeline: dict, avatars: dict) -> int:
         cards.dot(img, legend_x, y + 32, 7, color)
         legend_x -= 30
 
-    x0, x1 = PAD + 24 + LANE_LABEL_W, WIDTH - PAD - 24
+    x0, x1 = LANE_X, RIGHT
     span = max(until - since, 1)
 
     def at(ts: float) -> float:
@@ -262,7 +304,12 @@ def _draw_timeline(img, draw, y: int, timeline: dict, avatars: dict) -> int:
     lane_y = [y + top + i * (LANE_H + LANE_GAP) for i in range(len(lanes))]
     for ly in lane_y:  # дорожки
         cards.panel(img, (x0, ly, x1, ly + LANE_H), PANEL_HI, radius=LANE_H // 2)
-    for ts, label in timeline.get("ticks") or []:  # сетка по часам чата и подписи оси
+    for tick in timeline.get("ticks") or []:  # сетка по часам чата и подписи оси
+        if not isinstance(tick, (list, tuple)) or len(tick) != 2:
+            continue
+        ts, label = tick
+        if cards.finite(ts) is None or not since <= ts <= until:
+            continue
         gx = round(at(ts))
         draw.line([(gx, y + top - 6), (gx, y + top + lanes_h + 6)], fill=mix(PANEL_HI, MUTED, 0.35), width=1)
         half = cards.text_width(label, 18) / 2  # крайние подписи не вылезают за панель
@@ -273,7 +320,11 @@ def _draw_timeline(img, draw, y: int, timeline: dict, avatars: dict) -> int:
         cards.paste(img, cards.avatar(avatars.get(lane.get("avatar")), name, 26), PAD + 24, ly + (LANE_H - 26) / 2)
         draw_text(draw, (PAD + 24 + 36, ly + LANE_H / 2), name, 22, FG, anchor="lm", max_w=LANE_LABEL_W - 44)
         for game in lane.get("games") or []:
-            gx0, gx1 = at(game["start"]), at(game["end"])
-            gx1 = max(gx1 - 1, gx0 + 8)  # зазор между соседними играми и минимальная ширина «короткой» игры
-            cards.panel(img, (gx0, ly + 3, gx1, ly + LANE_H - 3), WIN if game.get("won") else LOSS, radius=(LANE_H - 6) // 2)
+            visible = _game_span(game.get("start"), game.get("end"), since, until)
+            if visible is None:
+                continue
+            gx0, gx1 = visible
+            won = game.get("won")
+            tone = (WIN if won else LOSS) if won is not None else MUTED
+            cards.panel(img, (gx0, ly + 3, gx1, ly + LANE_H - 3), tone, radius=(LANE_H - 6) // 2)
     return y + height + 8

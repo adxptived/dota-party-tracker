@@ -2,7 +2,7 @@
 K/D/A, форма, полоска винрейта, спарклайн, плитки показателей.
 
 Все карточки бота (матч, рейтинг, игрок, рекорды…) собираются из этих функций, чтобы выглядеть одинаково:
-единая тёмная палитра (как у графиков, charts.py), ширина 1280 px, шрифт не мельче 18 px (на телефоне
+единая тёмная палитра (как у графиков, charts.py), ширина 1280 px, основные подписи от 18 px (на телефоне
 картинка показывается втрое мельче), победа — зелёный, поражение — красный, свои игроки — золото.
 Рисуем на Pillow. Шрифт — Inter из assets/fonts (подмножество с кириллицей и табличными цифрами: столбцы чисел
 стоят ровно); крупные жирные надписи — Inter Display. Символы, которых в Inter нет (редкие знаки в никах),
@@ -19,7 +19,7 @@ import math
 import os
 import logging
 from functools import lru_cache
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from mmrbot.charts import BG, FG, GRID, LOSS, MUTED, PALETTE, PANEL, WIDTH_PX, WIN
 from mmrbot.heroes import hero_name
@@ -123,35 +123,59 @@ def _tracked(text: str, size: int) -> bool:
     return digits == 0 or (digits <= 3 and sum(ch.isalpha() for ch in text) >= 6)
 
 
+def finite(value) -> int | float | None:
+    """Оставляем настоящие числа, в том числе ноль. Не подменяем пропуски и bool числами."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return value if isinstance(value, float) and math.isfinite(value) else None
+
+
 def clean(text) -> str:
-    """Убираем управляющие символы и эмодзи вне BMP — в шрифтах карточек их нет, рисовались бы квадраты."""
-    return "".join(ch for ch in str(text or "") if ch.isprintable() and ord(ch) <= 0xFFFF).strip()
+    """Убираем управляющие символы и неподдерживаемые эмодзи. Число 0 — полноценное значение."""
+    if text is None:
+        return ""
+    return "".join(ch for ch in str(text) if ch.isprintable() and ord(ch) <= 0xFFFF and ch not in "\ufe0e\ufe0f").strip()
+
+
+def _ellipsize(text: str, measure: Callable[[str], float], max_w: float) -> str:
+    """Ищем префикс двоичным поиском, не кэшируя каждое из тысяч сокращений длинного ника."""
+    if not text or max_w <= 0:
+        return ""
+    if measure(text) <= max_w:
+        return text
+    if measure("…") > max_w:
+        return ""
+    low, high = 0, len(text)
+    while high - low > 1:
+        mid = (low + high) // 2
+        if measure(text[:mid].rstrip() + "…") <= max_w:
+            low = mid
+        else:
+            high = mid
+    return text[:low].rstrip() + "…"
 
 
 def fit(text: str, fnt, max_w: float) -> str:
     """Обрезает текст многоточием, чтобы он влез в max_w пикселей."""
-    if fnt.getlength(text) <= max_w:
-        return text
-    while text and fnt.getlength(text + "…") > max_w:
-        text = text[:-1]
-    return text.rstrip() + "…"
+    return _ellipsize(text, fnt.getlength, max_w)
 
 
 @lru_cache(maxsize=4096)
 def text_width(text: str, size: int, bold: bool = False, track: Optional[bool] = None) -> float:
     """Ширина текста в пикселях. track: разрядка (None — по правилу `_tracked`, False — никогда).
     Результат кэшируется: одни и те же подписи, ники и числа измеряются на каждой карточке."""
-    width = sum(fnt.getlength(part) for fnt, part in _runs(text, size, bold))
+    if not text:
+        return 0.0
+    runs = _runs(text, size, bold)
     tracked = _tracked(text, size) if track is None else track
-    return width + size * TRACKING * (len(text) - 1) if tracked else width
+    if tracked:
+        # Та же раскладка, что и в _text_mask: при разрядке нет кернинга между буквами.
+        return sum(fnt.getlength(ch) for fnt, part in runs for ch in part) + size * TRACKING * (len(text) - 1)
+    return sum(fnt.getlength(part) for fnt, part in runs)
 
 
-def _fit(text: str, size: int, bold: bool, max_w: float) -> str:
-    if text_width(text, size, bold) <= max_w:
-        return text
-    while text and text_width(text + "…", size, bold) > max_w:
-        text = text[:-1]
-    return text.rstrip() + "…"
+def _fit(text: str, size: int, bold: bool, max_w: float, track: Optional[bool] = None) -> str:
+    return _ellipsize(text, lambda part: text_width(part, size, bold, track), max_w)
 
 
 # Сглаживание букв — LEVELS ступеней прозрачности вместо 256: глазу разницы нет даже при увеличении вдвое,
@@ -186,9 +210,10 @@ def _text_mask(text: str, size: int, bold: bool, tracked: bool):
     return mask, ascent, ascent + descent, total, pad
 
 
-def fit_size(text: str, size: int, bold: bool, max_w: float, min_size: int) -> int:
+def fit_size(text: str, size: int, bold: bool, max_w: float, min_size: int,
+             track: Optional[bool] = None) -> int:
     """Кегль, при котором текст влезает в max_w: уменьшаем шаг за шагом, но не мельче min_size."""
-    while size > min_size and text_width(text, size, bold) > max_w:
+    while size > min_size and text_width(text, size, bold, track) > max_w:
         size -= 1
     return size
 
@@ -197,10 +222,12 @@ def draw_text(draw, xy, text: str, size: int, fill=FG, bold: bool = False, ancho
               max_w: Optional[float] = None, track: Optional[bool] = None, shrink: Optional[int] = None) -> None:
     """Надпись. max_w — предел ширины: длинный текст обрезается многоточием; с shrink сначала уменьшается кегль
     (не мельче shrink) — длинный ник или подпись видны целиком, а не обрываются на полуслове."""
-    if max_w and shrink and shrink < size:
-        size = fit_size(text, size, bold, max_w, shrink)
-    if max_w:
-        text = _fit(text, size, bold, max_w)
+    if max_w is not None:
+        if max_w <= 0:
+            return
+        if shrink and shrink < size:
+            size = fit_size(text, size, bold, max_w, shrink, track)
+        text = _fit(text, size, bold, max_w, track)
     if not text:
         return
     tracked = _tracked(text, size) if track is None else track
@@ -213,7 +240,7 @@ def draw_text(draw, xy, text: str, size: int, fill=FG, bold: bool = False, ancho
 
 def signed(value, zero: str = "0") -> str:
     """+75 / −12 (настоящий минус) / 0; None → «—»."""
-    if value is None:
+    if finite(value) is None:
         return "—"
     value = round(value)
     if value == 0:
@@ -222,7 +249,7 @@ def signed(value, zero: str = "0") -> str:
 
 
 def delta_color(value, neutral: str = MUTED) -> str:
-    if value is None or round(value) == 0:
+    if finite(value) is None or round(value) == 0:
         return neutral
     return WIN if value > 0 else LOSS
 
@@ -233,8 +260,11 @@ def mix(a: str, b: str, t: float) -> str:
     return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(ra, rb))
 
 
+@lru_cache(maxsize=512)
 def _rgb(color: str) -> tuple[int, int, int]:
     color = color.lstrip("#")
+    if len(color) == 3:
+        color = "".join(ch * 2 for ch in color)
     return int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
 
 
@@ -437,6 +467,13 @@ def edge_stripe(img, x: float, y0: float, y1: float, color: str) -> None:
 ICON_W, ICON_H = 112, 63  # 16:9, как у иконок dota_react
 
 
+def _round_alpha(image, radius: int) -> None:
+    """Скругляя, сохраняем прозрачность внутри иконки, а не заменяем её сплошным прямоугольником."""
+    from PIL import ImageChops
+    mask = _rr_mask(*image.size, radius)
+    image.putalpha(ImageChops.multiply(image.getchannel("A"), mask))
+
+
 @lru_cache(maxsize=256)
 def _hero_icon_cached(data: Optional[bytes], hero_id, w: int, h: int, radius: int):
     from PIL import Image, ImageDraw
@@ -451,7 +488,7 @@ def _hero_icon_cached(data: Optional[bytes], hero_id, w: int, h: int, radius: in
         name = hero_name(hero_id) if hero_id else "?"
         initials = "".join(word[0] for word in name.replace("-", " ").split()[:2]).upper() or "?"
         ImageDraw.Draw(icon).text((w / 2, h / 2), initials, font=font(max(12, h * 5 // 12), True), fill=MUTED, anchor="mm")
-    icon.putalpha(_rr_mask(w, h, radius))
+    _round_alpha(icon, radius)
     return icon
 
 
@@ -474,7 +511,7 @@ def number_plate(img, draw, cx: float, cy: float, text: str, border: str, h: int
 
 def level_badge(img, draw, cx: float, cy: float, level, r: int = 14) -> None:
     """Уровень героя плашкой с золотой каймой; не число — ничего не рисуем."""
-    if isinstance(level, bool) or not isinstance(level, (int, float)) or level <= 0:
+    if finite(level) is None or level <= 0:
         return
     number_plate(img, draw, cx, cy, str(int(level)), GOLD, h=(r + 2) * 2)
 
@@ -502,7 +539,7 @@ def _plus_badge_icon(tier: str, size: int):
 def plus_badge(img, draw, x: float, y: float, xp, size: int = PLUS_BADGE, plate_h: int = 24) -> None:
     """Значок тира героя в Dota Plus (левый верхний угол — (x, y)) и под ним, внахлёст, плашка уровня — такая же,
     как у уровня героя, только с каймой цвета тира: число не сливается с картинкой значка. Героя не качали — ничего."""
-    level = plus_level(xp)
+    level = plus_level(finite(xp))
     tier = plus_tier(level)
     if tier is None:
         return
@@ -512,13 +549,87 @@ def plus_badge(img, draw, x: float, y: float, xp, size: int = PLUS_BADGE, plate_
     number_plate(img, draw, x + size / 2, y + size - plate_h * 0.2, str(level), PLUS_COLORS[tier], h=plate_h)
 
 
+def _hero_levels(level, plus_xp) -> tuple[str, int | None]:
+    valid = finite(level) is not None and 1 <= level <= 99 and level == int(level)
+    return str(int(level)) if valid else "", plus_level(finite(plus_xp)) or None
+
+
+def hero_badges_height(level, plus_xp, level_r: int = 14) -> int:
+    """Дополнительная высота для значков под портретом, включая зазор 2 px."""
+    return level_r * 2 if any(_hero_levels(level, plus_xp)) else 0
+
+
 def hero_badges(img, draw, x: float, y: float, w: float, h: float, level, plus_xp, level_r: int = 14,
                 plus_size: int = PLUS_BADGE, overhang: int = 12) -> None:
-    """Значки на иконке героя с левым верхним углом (x, y) и размером w×h: уровень — плашка слева внизу,
-    тир Dota Plus — справа внизу, частью вне иконки (на `overhang` пикселей). Чего не знаем, того не рисуем."""
-    level_badge(img, draw, x + 6, y + h - 4, level, r=level_r)
-    plus_badge(img, draw, x + w - plus_size + overhang, y + h - plus_size + overhang // 2 - 6, plus_xp, plus_size,
-               plate_h=level_r * 2 - 4)
+    """Уровни отдельным рядом под портретом. Числа не перекрывают ни героя, ни значок Dota Plus.
+
+    Вызывающий код резервирует hero_badges_height. Старый overhang оставлен для совместимости.
+    """
+    hero, plus = _hero_levels(level, plus_xp)
+    tier = plus_tier(plus)
+    if not hero and not tier:
+        return
+    height = level_r * 2 - 2
+    size = min(plus_size, height)
+    gap = 7 if hero and tier else 0
+
+    def width(text):
+        return max(height, round(text_width(text, round(height * 0.53), True, False) + height * 0.5))
+
+    hero_w = width(hero) if hero else 0
+    plus_w = width(str(plus)) if tier else 0
+    if tier:
+        size = max(0, min(size, int(w) - hero_w - plus_w - gap - 3))
+    icon = _plus_badge_icon(tier, size) if tier and size else None
+    icon_w = size + 3 if icon is not None else 0
+    left = x + (w - hero_w - gap - icon_w - plus_w) / 2
+    cy = y + h + 2 + height / 2
+    if hero:
+        number_plate(img, draw, left + hero_w / 2, cy, hero, GOLD, h=height)
+        left += hero_w + gap
+    if icon is not None:
+        paste(img, icon, left, cy - size / 2)
+    if tier:
+        number_plate(img, draw, left + icon_w + plus_w / 2, cy, str(plus), PLUS_COLORS[tier], h=height)
+
+
+def hero_level_text(level, plus_xp) -> str:
+    """Два независимых уровня; неизвестные значения не показываем."""
+    hero, plus = _hero_levels(level, plus_xp)
+    return " · ".join(text for text in (f"Ур. {hero}" if hero else "", f"D+ {plus}" if plus else "") if text)
+
+
+def draw_hero_levels(img, draw, x: float, cy: float, w: float, level, plus_xp, size: int = 18,
+                     align: str = "lm") -> None:
+    """Уровни без рамки; рядом с D+ только значок его тира."""
+    text = hero_level_text(level, plus_xp)
+    if not text:
+        return
+    hero, plus = _hero_levels(level, plus_xp)
+    tier = plus_tier(plus)
+    side = min(size, 18)
+    icon = _plus_badge_icon(tier, side) if tier else None
+    lead = f"Ур. {hero} · " if hero else ""
+    label = f"D+ {plus}"
+    gap = 4
+    if icon is not None:
+        for font_size in range(size, 11, -1):
+            lead_w = text_width(lead, font_size, False, track=False) if lead else 0
+            total = lead_w + side + gap + text_width(label, font_size, False, track=False)
+            if total > w:
+                continue
+            left = x - total / 2 if align == "mm" else x
+            if lead:
+                draw_text(draw, (left, cy), lead, font_size, FG, anchor="lm", track=False)
+            paste(img, icon, left + lead_w, cy - side / 2)
+            draw_text(draw, (left + lead_w + side + gap, cy), label, font_size, FG, anchor="lm", track=False)
+            return
+    draw_text(draw, (x, cy), text, size, FG, anchor=align, max_w=w, shrink=12, track=False)
+
+
+def portrait_levels(img, draw, x: float, y: float, w: float, h: float, level, plus_xp, level_r: int = 14) -> None:
+    """В узких карточках используем прежнее место под портретом."""
+    draw_hero_levels(img, draw, x + w / 2, y + h + level_r + 1, w, level, plus_xp, align="mm")
 
 
 def paste(img, sprite, x: float, y: float) -> None:
@@ -541,7 +652,7 @@ def _avatar_cached(data: Optional[bytes], label: str, size: int):
         letter = (clean(label) or "?")[0].upper()
         ImageDraw.Draw(face).text((size / 2, size / 2), letter, font=font(max(12, size * 9 // 20), True),
                                   fill=mix(base, FG, 0.55), anchor="mm")
-    face.putalpha(_rr_mask(size, size, corner(size)))
+    _round_alpha(face, corner(size))
     return face
 
 
@@ -588,6 +699,10 @@ def _real_badge(medal_png: bytes, star_png: Optional[bytes], size: int):
 
 def rank_badge(rank_tier: Optional[int], size: int = 64):
     """Значок ранга: настоящая медаль со звёздами (если загружена), иначе нарисованная."""
+    if finite(rank_tier) is None or not 0 <= rank_tier < 90 or rank_tier != int(rank_tier):
+        rank_tier = None
+    elif rank_tier:
+        rank_tier = int(rank_tier)
     source = rank_icon_source
     medal, stars = (rank_tier // 10, rank_tier % 10) if rank_tier else (0, 0)
     if source is not None and 0 <= medal <= 8:
@@ -667,14 +782,20 @@ def value_text(draw, xy, text: str, size: int, fill=FG, anchor: str = "rm") -> f
 def delta_text(draw, xy, text: str, size: int, color: str = MUTED, anchor: str = "rm", max_w: Optional[float] = None) -> None:
     """Строка «+75 за 56 игр»: число со знаком — цветом color, пояснение после него — приглушённо."""
     text = clean(text)
-    if max_w:
+    if max_w is not None:
         text = _fit(text, size, False, max_w)
     head, _, tail = text.partition(" ")
     if not tail or head[:1] not in "+−-":
         draw_text(draw, xy, text, size, color, anchor=anchor)
         return
     tail = " " + tail
-    head_w, tail_w = text_width(head, size, True), text_width(tail, size)
+    head_w = text_width(head, size, True)
+    if max_w is not None:
+        if head_w >= max_w:
+            draw_text(draw, xy, head, size, color, bold=True, anchor=anchor, max_w=max_w)
+            return
+        tail = _fit(tail, size, False, max_w - head_w)
+    tail_w = text_width(tail, size)
     x = xy[0] - (head_w + tail_w if anchor[0] == "r" else 0)
     draw_text(draw, (x, xy[1]), head, size, color, bold=True, anchor="l" + anchor[1])
     draw_text(draw, (x + head_w, xy[1]), tail, size, MUTED, anchor="l" + anchor[1])
@@ -706,13 +827,16 @@ def winrate_bar(img, box, wins: int, losses: int, radius: Optional[int] = None) 
     if w <= 0 or h <= 0:
         return
     r = radius if radius is not None else h // 2
+    wins, losses = max(0, wins), max(0, losses)
     total = wins + losses
     lose = mix(LOSS, BG, 0.5)
-    if total == 0 or wins == 0 or losses == 0 or w < h * 3:
-        img.paste(GRID if total == 0 else WIN if losses == 0 else lose, (x0, y0), _rr_mask(w, h, min(r, w // 2)))
+    if not wins or not losses or w < 2:
+        img.paste(GRID if total == 0 else WIN if wins >= losses else lose, (x0, y0), _rr_mask(w, h, min(r, w // 2)))
         return
-    gap = 3
-    green = min(max(round(w * wins / total), h), w - h - gap)  # обе части видны даже при 1 из 100
+    # Даже при узкой колонке не превращаем смешанный результат в 100% поражений.
+    gap = min(3, w // 8)
+    minimum = h if w >= h * 3 else 1
+    green = min(max(round(w * wins / total), minimum), w - gap - minimum)
     img.paste(WIN, (x0, y0), _rr_mask(green, h, min(r, green // 2)))
     rest = w - green - gap
     img.paste(lose, (x0 + green + gap, y0), _rr_mask(rest, h, min(r, rest // 2)))
@@ -741,12 +865,12 @@ def sparkline(img, box, values: Sequence[float], color: str = ACCENT, fill: bool
     from PIL import Image, ImageDraw
     x0, y0, x1, y1 = (round(v) for v in box)
     w, h = x1 - x0, y1 - y0
-    pts = [float(v) for v in values if v is not None]
+    pts = [float(v) for v in values if finite(v) is not None]
     if w <= 8 or h <= 8 or not pts:
         return
     if len(pts) == 1:
         pts = pts * 2
-    ss, m = 3, 6
+    ss, m = 3, min(6, (min(w, h) - 1) // 2)
     lo, hi = min(pts), max(pts)
     span = (hi - lo) or 1.0
     xy = [((m + (w - 2 * m) * i / (len(pts) - 1)) * ss, (h - m - (h - 2 * m) * ((v - lo) / span if hi != lo else 0.5)) * ss)
@@ -825,16 +949,17 @@ def header(img, draw, title: str, subtitle: Optional[str] = None, badge: Optiona
 
     Метка исхода (цвет победы/поражения/стороны) — залитая таблетка; остальные (период и т. п.) — спокойный chip.
     """
-    right = WIDTH - PAD
-    if badge:
+    right = img.width - PAD
+    if badge and clean(badge[0]).casefold() != clean(title).casefold():
+        label = _fit(clean(badge[0]), 26, True, img.width * 0.38, track=False)
         if badge[1] in SOLID_BADGES:
-            w = pill(img, draw, right, y + 30, badge[0], BG, badge[1], size=26, align="right", pad=22)
+            w = pill(img, draw, right, y + 30, label, BG, badge[1], size=26, align="right", pad=22)
         else:
-            w = chip(img, draw, right, y + 30, badge[0], badge[1], size=22, align="right", pad=18)
+            w = chip(img, draw, right, y + 30, label, badge[1], size=22, align="right", pad=18)
         right -= w + 24
-    draw_text(draw, (PAD, y - 4), clean(title), 46, FG, bold=True, max_w=right - PAD)
+    draw_text(draw, (PAD, y - 4), clean(title), 46, FG, bold=True, max_w=right - PAD, shrink=30)
     if subtitle:
-        draw_text(draw, (PAD, y + 56), clean(subtitle), 22, MUTED, max_w=WIDTH - 2 * PAD)
+        draw_text(draw, (PAD, y + 56), clean(subtitle), 22, MUTED, max_w=img.width - 2 * PAD, shrink=18)
     return y + (54 + 36 if subtitle else 54) + 18
 
 

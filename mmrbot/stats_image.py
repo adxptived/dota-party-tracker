@@ -45,7 +45,7 @@ def render_stats_image(
     подписаны, только если хоть у одной строки есть что в них показать.
     """
     icons, avatars = icons or {}, avatars or {}
-    tiles, records, awards = tiles or [], records or [], awards or []
+    tiles, records, awards = (tiles or [])[:4], (records or [])[:6], (awards or [])[:6]
     canvas = cards.Canvas(400 + len(rows) * (ROW_H + ROW_GAP) + 240 + len(records) * 40 + len(awards) * 60 + 80)
     img, draw = canvas.img, canvas.draw
 
@@ -79,6 +79,28 @@ def render_stats_image(
     return canvas.png(y)
 
 
+def _count(value) -> int | None:
+    if cards.finite(value) is not None and 0 <= value <= 99999999 and int(value) == value:
+        return int(value)
+    return None
+
+
+def _draw_name(draw, name: str, mid: float) -> None:
+    """Обычный ник остаётся на исходной позиции. Длинный переносим над строкой ранга."""
+    if cards.text_width(name, 22, True) <= NAME_MAX_W:
+        draw_text(draw, (NAME_X, mid - 17), name, 28, FG, bold=True, anchor="lm", max_w=NAME_MAX_W, shrink=22)
+        return
+    cut = len(name) // 2
+    spaces = [i for i, char in enumerate(name) if char == " "]
+    if spaces:
+        word = min(spaces, key=lambda i: abs(cut - i))
+        if all(cards.text_width(part, 19, True, False) <= NAME_MAX_W for part in (name[:word], name[word + 1:])):
+            cut = word
+    for line_y, part in ((mid - 32, name[:cut]), (mid - 10, name[cut:])):
+        draw_text(draw, (NAME_X, line_y), part.strip(), 21, FG, bold=True, anchor="lm",
+                  max_w=NAME_MAX_W, shrink=18, track=False)
+
+
 def _draw_row(img, draw, y: int, place: int, row: dict, icons: dict, avatars: dict) -> None:
     box = (PAD, y, WIDTH - PAD, y + ROW_H)
     if place == 1:  # лидер: золотой отсвет слева и полоса
@@ -94,31 +116,46 @@ def _draw_row(img, draw, y: int, place: int, row: dict, icons: dict, avatars: di
 
     streak = row.get("streak")
     chip = None
-    if streak and streak[1] >= STREAK_MIN:
+    if (isinstance(streak, (tuple, list)) and len(streak) >= 2 and streak[0] in ("W", "L")
+            and isinstance(streak[1], int) and STREAK_MIN <= streak[1] <= 999999):
         chip = f"{'▲' if streak[0] == 'W' else '▼'} {streak[1]} подряд"
-    draw_text(draw, (NAME_X, mid - 17), name, 28, FG, bold=True, anchor="lm", max_w=NAME_MAX_W, shrink=22)
+    _draw_name(draw, name, mid)
     cards.paste(img, cards.rank_badge(row.get("rank_tier"), 30), NAME_X, mid + 3)
     rank_text = clean(row.get("rank_text"))
+    sub = clean(row.get("sub"))
+    # Длинная дельта и чип серии стояли в одной зоне. Считаем общую границу, оставляя зазор.
+    sub_room = min(230, cards.text_width(sub, 20, True) + 4) if sub else 0
+    rank_right = min(NAME_X + NAME_MAX_W, BIG_RIGHT - sub_room - 14)
     chip_w = cards.text_width(chip, 15, True, False) + 20 + 12 if chip else 0
-    draw_text(draw, (NAME_X + 40, mid + 18), rank_text, 20, MUTED, anchor="lm", max_w=NAME_MAX_W - 40 - chip_w)
-    if chip:  # текущая серия — в строке ранга: ник целиком, а кто на ходу и кто в яме, видно без строки «Форма»
-        x = NAME_X + 40 + min(cards.text_width(rank_text, 20), NAME_MAX_W - 40 - chip_w) + 12
+    room = rank_right - NAME_X - 40 - chip_w
+    rank_size = cards.fit_size(rank_text, 20, False, room, 16)
+    draw_text(draw, (NAME_X + 40, mid + 18), rank_text, rank_size, MUTED, anchor="lm", max_w=room)
+    if chip:
+        x = NAME_X + 40 + min(cards.text_width(rank_text, rank_size), room) + 12
         cards.chip(img, draw, x, mid + 18, chip, WIN if streak[0] == "W" else LOSS, size=15, pad=10, base=PANEL)
 
-    cards.value_text(draw, (BIG_RIGHT, mid - 13), row.get("big"), 38, row.get("big_color") or FG)
-    if row.get("sub"):
-        cards.delta_text(draw, (BIG_RIGHT, mid + 23), row["sub"], 20, row.get("sub_color") or MUTED, max_w=230)
+    value = row.get("big")
+    value = clean(value) if isinstance(value, str) or cards.finite(value) is not None else ""
+    value_room = BIG_RIGHT - NAME_X - NAME_MAX_W - 12
+    value_size = cards.fit_size(value, 38, True, value_room, 24)
+    cards.value_text(draw, (BIG_RIGHT, mid - 13), cards._fit(value, value_size, True, value_room) or "—",
+                     value_size, row.get("big_color") or FG)
+    wins, losses = _count(row.get("wins")), _count(row.get("losses"))
+    if sub and not (wins == losses == 0 and sub in ("сегодня игр не было", "игр не было")):
+        cards.delta_text(draw, (BIG_RIGHT, mid + 23), sub, 20, row.get("sub_color") or MUTED, max_w=sub_room)
 
-    wins, losses = row.get("wins") or 0, row.get("losses") or 0
-    games = wins + losses
-    if games:
-        draw_text(draw, (WL_X, mid - 15), f"{wins}–{losses}", 28, FG, bold=True, anchor="lm")
+    if wins is None or losses is None:
+        draw_text(draw, (WL_X, mid), "—", 22, MUTED, anchor="lm")
+    elif wins + losses:
+        draw_text(draw, (WL_X, mid - 15), f"{wins}–{losses}", 28, FG, bold=True, anchor="lm",
+                  max_w=FORM_X - WL_X - 16, shrink=20)
         cards.winrate_bar(img, (WL_X, mid + 12, WL_X + BAR_W, mid + 22), wins, losses)
-        draw_text(draw, (WL_X + BAR_W + 12, mid + 17), f"{round(wins * 100 / games)}%", 20, MUTED, anchor="lm")
+        draw_text(draw, (WL_X + BAR_W + 12, mid + 17), f"{round(wins * 100 / (wins + losses))}%", 20, MUTED, anchor="lm")
     else:
         draw_text(draw, (WL_X, mid), "игр нет", 22, MUTED, anchor="lm")
 
-    form = list(row.get("form") or [])[-FORM_MAX:]
+    raw_form = row.get("form")
+    form = raw_form[-FORM_MAX:] if isinstance(raw_form, (list, tuple)) else []
     if form:
         cards.form_dots(img, FORM_X, mid, form, r=8, gap=5)
 
@@ -153,8 +190,8 @@ def _draw_records(img, draw, y: int, records: list, icons: dict) -> int:
         cards.paste(img, cards.hero_icon(icons.get(hero_id), hero_id, 96, 54, 8), x0 + 16, y0 + 21)
         tx = x0 + 128
         cards.caption(draw, (tx, y0 + 22), rec.get("label"), max_w=w - 144)
-        draw_text(draw, (tx, y0 + 50), clean(rec.get("value")), 26, GOLD, bold=True, anchor="lm", max_w=w - 144)
-        draw_text(draw, (tx, y0 + 78), clean(rec.get("player")), 19, FG, anchor="lm", max_w=w - 144)
+        draw_text(draw, (tx, y0 + 50), clean(rec.get("value")) or "—", 26, GOLD, bold=True, anchor="lm", max_w=w - 144, shrink=19)
+        draw_text(draw, (tx, y0 + 78), clean(rec.get("player")) or "—", 19, FG, anchor="lm", max_w=w - 144, shrink=16)
     rows_used = (len(records) + per_row - 1) // per_row
     return y + rows_used * (96 + TILE_GAP)
 
@@ -182,7 +219,7 @@ def _draw_awards(img, draw, y: int, awards: list, title: str = "НАГРАДЫ")
         _medal(img, x0 + 44, y0 + AWARD_H / 2)
         tx, room = x0 + 84, w - 84 - 18
         cards.caption(draw, (tx, y0 + 24), award.get("title"), max_w=room)
-        draw_text(draw, (tx, y0 + 53), clean(award.get("player")), 26, FG, bold=True, anchor="lm", max_w=room)
+        draw_text(draw, (tx, y0 + 53), clean(award.get("player")) or "—", 26, FG, bold=True, anchor="lm", max_w=room, shrink=19)
         draw_text(draw, (tx, y0 + 82), clean(award.get("detail")), 19, GOLD, anchor="lm", max_w=room)
     rows_used = (len(awards) + per_row - 1) // per_row
     return y + rows_used * (AWARD_H + TILE_GAP) - TILE_GAP + 8

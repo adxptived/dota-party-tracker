@@ -33,6 +33,7 @@ async def main() -> None:
     storage = Storage(
         config.db_path, default_digest_hour=config.default_digest_hour,
         default_mmr_step=config.default_mmr_step, default_tz=config.default_tz, max_players=config.max_players,
+        allowed_chats=config.allowed_chats,
     )
     od = OpenDota(
         api_key=config.opendota_api_key, min_interval=config.opendota_min_interval, burst=config.opendota_burst,
@@ -60,6 +61,7 @@ async def main() -> None:
     dp["od"] = od
     dp["stratz"] = stratz
     dp["inline_cache_chat"] = config.inline_cache_chat
+    dp["allowed_chats"] = config.allowed_chats
     dp["owner_user_ids"] = config.owner_user_ids
     gate = ChatGateMiddleware(config.allowed_chats, storage)
     dp.message.outer_middleware(gate)

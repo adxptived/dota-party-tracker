@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import logging
 import re
@@ -14,9 +15,10 @@ import weakref
 from typing import Optional
 
 from mmrbot import avatars, hero_icons, item_icons, perf
+from mmrbot.items import with_slots
 from mmrbot.alert_image import alert_caption, render_alert_image
 from mmrbot.boards import (
-    CAPTION_LIMIT, HeroBoard, ImageBoard, LookupBoard, MatchBoard, MatchupsBoard, build_png, fit_caption,
+    CAPTION_LIMIT, HeroBoard, HistoryBoard, ImageBoard, LookupBoard, MatchBoard, MatchupsBoard, build_png, fit_caption,
 )
 from mmrbot.contest_image import MAX_TABLE as CONTEST_TABLE_LIMIT, render_contest_image
 from mmrbot.daily_image import render_daily_image
@@ -79,7 +81,7 @@ from mmrbot.tracker import (
     fill_alert_times_from_stratz,
     persist_builds,
     restore_builds,
-    BUILD_FIELDS, enrich_match_builds,
+    BEAR_FIELDS, BUILD_FIELDS, enrich_match_builds,
     finish_refresh,
     build_chat_comparison,
     build_daily_report,
@@ -163,7 +165,27 @@ def _kick_finish(storage: Storage, od: OpenDota, chat_id: int) -> None:
 
 
 COMMAND_REFRESH_WAIT = 4.0  # сек: ожидание обновления по умолчанию; настройка COMMAND_REFRESH_WAIT живёт в od.command_wait
-_background_refreshes: set = set()
+_background_refreshes: dict[tuple, asyncio.Task] = {}
+
+
+def _refresh_task(storage, od, chat_id: int, stratz) -> asyncio.Task:
+    """Одно обновление на чат и набор клиентов. Параллельные команды ждут его каждая в своём бюджете."""
+    loop = asyncio.get_running_loop()
+    key = (loop, id(storage), id(od), chat_id, id(stratz))
+    task = _background_refreshes.get(key)
+    if task is not None and not task.done():
+        return task
+
+    def finished(done: asyncio.Task) -> None:
+        if _background_refreshes.get(key) is done:
+            del _background_refreshes[key]
+        if not done.cancelled():
+            done.exception()  # если все ожидающие уже ответили из кэша
+
+    task = loop.create_task(refresh_only(storage, od, chat_id, stratz))
+    _background_refreshes[key] = task  # сильная ссылка до завершения, включая таймауты команд
+    task.add_done_callback(finished)
+    return task
 
 # Какие команды ждут обновление (в пределах бюджета), а какие отвечают сразу из БД, а обновление идёт фоном.
 # Ждут отчёты, где свежая игра меняет картину (рейтинг, ±MMR, график, рекорды, матч). Не ждут разрезы по героям/ролям:
@@ -191,16 +213,13 @@ async def refresh_with_budget(
     отменяясь, доходит фоном. Ошибка обновления в пределах бюджета поднимается наверх, как раньше.
     """
     wait = getattr(od, "command_wait", COMMAND_REFRESH_WAIT) if budget is None else budget
-    task = asyncio.ensure_future(refresh_only(storage, od, chat_id, stratz))
+    task = _refresh_task(storage, od, chat_id, stratz)
     with perf.phase("refresh"):  # то, сколько команда реально прождала обновление
         done, _ = await asyncio.wait({task}, timeout=wait)
     if task in done:
         task.result()
         return True
     log.info("Обновление чата %s дольше %.1f с — отвечаем из БД, обновление идёт фоном", chat_id, wait)
-    _background_refreshes.add(task)  # держим ссылку: иначе задачу может собрать GC
-    task.add_done_callback(_background_refreshes.discard)
-    task.add_done_callback(lambda t: t.cancelled() or t.exception())  # без «exception was never retrieved»
     return False
 
 
@@ -364,7 +383,7 @@ async def _attach_best_build(od, report: dict, stratz=None, storage=None) -> Non
     if not best:
         return
     match = best["match"]
-    row = {"account_id": match.get("account_id")}
+    row = {"account_id": match.get("account_id"), "hero_id": match.get("hero_id")}
     if od is not None and not provider_down(od):
         try:
             builds = await asyncio.to_thread(od.get_match_builds, match["match_id"])
@@ -373,13 +392,23 @@ async def _attach_best_build(od, report: dict, stratz=None, storage=None) -> Non
             builds = None
         build = (builds or {}).get(match.get("hero_id"))
         if build:
-            row.update({key: build[key] for key in BUILD_FIELDS if key in build})
+            row.update({key: build[key] for key in (*BUILD_FIELDS, *BEAR_FIELDS) if key in build})
     event = {"match_id": match["match_id"], "rows": [row]}
     await asyncio.to_thread(fill_alert_times_from_stratz, event, stratz)
     restore_builds(storage, match["match_id"], [row])
     persist_builds(storage, match["match_id"], [row])
-    if row.get("items") or row.get("neutral_item"):
-        best["build"] = {key: row[key] for key in BUILD_FIELDS if key in row}
+    if any(row.get(key) for key in ("items", "neutral_item", "bear_items", "bear_neutral", "shard", "scepter")):
+        best["build"] = {key: row[key] for key in (*BUILD_FIELDS, *BEAR_FIELDS) if key in row}
+
+
+def _build_item_ids(row: dict) -> list[int]:
+    """Предметы игрока и медведя, включая оба нейтральных слота; не запрашивать пустые иконки."""
+    ids = [row.get("neutral_item"), row.get("bear_neutral")]
+    for field in ("items", "bear_items"):
+        items = row.get(field)
+        if isinstance(items, (tuple, list)):
+            ids.extend(items[:6])
+    return [item for item in ids if type(item) is int and item > 0]
 
 
 def _daily_png(view: dict) -> bytes:
@@ -392,8 +421,10 @@ def _daily_png(view: dict) -> bytes:
     found = avatar_loader.get_many(urls) if avatar_loader is not None else {}
     build = (view.get("best_game") or {}).get("build") or {}
     gear = item_icons.shared()
-    item_ids = [i for i in (build.get("items") or []) + [build.get("neutral_item")] if i]
+    item_ids = _build_item_ids(build)
     found_items = gear.get_many(item_ids) if gear is not None and item_ids else {}
+    if build:
+        view = dict(view, best_game=dict(view["best_game"], build=with_slots(build)))
     return render_daily_image(view, icons, found, found_items)
 
 
@@ -443,13 +474,15 @@ async def render_period_board(
 
 
 GRAPH_CACHE_TTL = 60  # сек: повторный график того же периода (переключение кнопок туда-обратно) — мгновенно
-_graph_cache: dict[tuple, tuple[float, Optional[tuple[bytes, str]]]] = {}
+GraphResult = tuple[bytes, str] | None
+_graph_cache: dict[tuple, tuple[float, GraphResult]] = {}
+GRAPH_CACHE_LIMIT = 32
 
 
 async def render_graph_board(
     storage: Storage, od: OpenDota, chat_id: int, period: str, stratz=None, refresh: bool = True,
     by_games: bool = False,
-) -> Optional[tuple[bytes, str]]:
+) -> GraphResult:
     """PNG-график ±MMR за период и подпись; None — за период игр не было.
 
     refresh=False — без запроса в OpenDota (смена периода под уже показанным графиком: данные только что обновлены).
@@ -465,6 +498,8 @@ async def render_graph_board(
         return cached[1]
     for key in [k for k, v in _graph_cache.items() if time.monotonic() - v[0] >= GRAPH_CACHE_TTL]:
         _graph_cache.pop(key, None)  # просроченные картинки не копим в памяти
+    while len(_graph_cache) >= GRAPH_CACHE_LIMIT:
+        _graph_cache.pop(next(iter(_graph_cache)))
     now = int(time.time())
     since = period_since(period, now)
     series = await _build(build_mmr_series, storage, chat_id, since)
@@ -474,18 +509,17 @@ async def render_graph_board(
     label = {"day": "за сутки", "week": "за неделю", "month": "за месяц", "year": "за год",
              "all": "за всё время"}[period]
     roster = [p.display_name for p in storage.list_players(chat_id)]  # цвет закреплён за игроком, а не за местом
-    png = await _render(
-        render_mmr_chart, series, f"Динамика MMR {label}", chat.tz, since, now, by_games, roster
-    )
+    args = (series, f"Динамика MMR {label}", chat.tz, since, now, by_games, roster)
+    png = await _render(render_mmr_chart, *args)
     medals = ["🥇", "🥈", "🥉"]
     lines = []
-    for i, (name, pts) in enumerate(sorted(series.items(), key=lambda kv: kv[1][-1][1], reverse=True)[:10]):  # лимит подписи фото — 1024
+    for i, (name, pts) in enumerate(sorted(series.items(), key=lambda kv: kv[1][-1][1], reverse=True)):
         games, wins, total = series_stats(pts)
         lines.append(f"{medals[i] if i < 3 else '▫️'} <b>{html.escape(name)}</b> {total:+d} · {games_word(games)} · {round(wins * 100 / games)}%")
     caption = f"📈 <b>Динамика MMR {label}</b> · <i>оценка: ±{chat.mmr_step} за игру</i>\n" + "\n".join(lines)
     if refresh:
         caption = _with_stale(storage, chat_id, caption, od)
-    result = (png, caption)
+    result = (png, fit_caption(caption))
     _graph_cache[cache_key] = (time.monotonic(), result)
     return result
 
@@ -540,7 +574,8 @@ async def records_board(
 def _contest_png(period: str, table: list, noms: list, note, subtitle=None) -> bytes:
     """В потоке: аватары (кэш/CDN) + рендер соревнования."""
     avatar_loader = avatars.shared()
-    found = avatar_loader.get_many({r.get("avatar") for r in table[:CONTEST_TABLE_LIMIT]}
+    visible = table[:CONTEST_TABLE_LIMIT]
+    found = avatar_loader.get_many({r.get("avatar") for r in visible}
                                    | {e.get("avatar") for n in noms for e in n["entries"]}) if avatar_loader is not None else {}
     return render_contest_image(period, table, noms, found, note, subtitle)
 
@@ -654,13 +689,13 @@ async def player_board(
     refresh=False — только из БД, без обращений к OpenDota (inline-режим: ответить нужно за секунды).
     """
     summaries = await gather_summaries(storage, od, chat_id, refresh=refresh, stratz=stratz, command="player")
-    comparison = build_chat_comparison(summaries)
-    name_lower = name.strip().lower()
-    for summary in summaries:
-        if summary.display_name.lower() == name_lower or str(summary.account_id) == name.strip():
-            break
-    else:
+    key = name.strip().lower()
+    summary = next((s for s in summaries if s.display_name.lower() == key), None)
+    if summary is None:
+        summary = next((s for s in summaries if str(s.account_id) == key), None)
+    if summary is None:
         return None
+    comparison = build_chat_comparison(summaries)
     standing = standing_line(comparison, summary.display_name)
     tz = storage.get_or_create_chat(chat_id).tz
     board = ImageBoard(_with_stale(storage, chat_id, render_player_card(summary, standing=standing, tz=tz), od))
@@ -671,7 +706,8 @@ async def player_board(
         series = await _build(_mmr_values, storage, chat_id, player.id) if player is not None else []
         position = dict(comparison["players"].get(summary.display_name) or {}, size=comparison["size"])
         card = player_card(summary, position, series, plain, absolute=True, tz=tz)
-        board.png = await asyncio.to_thread(build_png, "карточку игрока", lambda: _player_png(card))
+        board.png = await asyncio.to_thread(build_png, "карточку игрока",
+                                             lambda: _player_png(card))
         if board.png is not None:
             board.caption = fit_caption(player_caption(summary) + (f"\n{note}" if note else ""))
     return board
@@ -758,7 +794,8 @@ def _plain(note: str) -> Optional[str]:
 def _player_heroes_png(title: str, badge, rows: list, roles: list, hidden: Optional[str], extra: int, note) -> bytes:
     """В потоке: иконки героев (кэш/CDN) + рендер «Героев игрока» (и позиций под ними)."""
     icon_loader = hero_icons.shared()
-    icons = icon_loader.get_many(r["hero_id"] for r in rows[:HEROES_LIMIT]) if icon_loader is not None else {}
+    visible = rows[:HEROES_LIMIT]
+    icons = icon_loader.get_many(r["hero_id"] for r in visible) if icon_loader is not None else {}
     return render_player_heroes_image(title, None, badge, rows, roles, icons, hidden, extra, note)
 
 
@@ -828,11 +865,10 @@ def _alert_png(event: dict, tz: str) -> bytes:
     rows = event.get("rows") or []
     found_icons = icons.get_many(r.get("hero_id") for r in rows) if icons is not None else {}
     found_avatars = loader.get_many(r.get("avatar") for r in rows) if loader is not None else {}
-    item_ids = [i for r in rows
-                for i in (r.get("items") or []) + [r.get("neutral_item")] + (r.get("bear_items") or []) + [r.get("bear_neutral")]
-                if i]
+    item_ids = [iid for row in rows for iid in _build_item_ids(row)]
     found_items = gear.get_many(item_ids) if gear is not None else {}
-    return render_alert_image(event, tz, found_icons, found_avatars, found_items)
+    view = dict(event, rows=[with_slots(row) for row in rows])
+    return render_alert_image(view, tz, found_icons, found_avatars, found_items)
 
 
 async def alert_board(event: dict, tz: str, image: bool = True, od=None, stratz=None, storage=None) -> ImageBoard:
@@ -877,44 +913,45 @@ def fill_plus_xp(storage, match: dict) -> None:
             player["plus_xp"] = known[player["account_id"]]
 
 
-def _warm_match(od, match_id: int) -> None:
-    """В потоке: прогреть кэш матча OpenDota (билды игроков для картинки) — пока идёт запрос к Stratz."""
-    if provider_down(od):
-        return
-    try:
-        od.get_match(match_id)
-    except Exception:
-        log.debug("Прогрев матча %s в OpenDota не удался", match_id, exc_info=True)
-
-
 async def _opendota_match(od, match_id: int) -> Optional[dict]:
-    """Полный матч из OpenDota в формате Stratz; None — не нашёлся, сервис лежит или сеть отказала."""
-    if od is None or provider_down(od):
+    """В том числе берём уже загруженный матч из кэша клиента во время паузы сети."""
+    if od is None:
         return None
     try:
-        return match_from_opendota(await asyncio.to_thread(od.get_match, match_id))
+        getter = getattr(od, "cached_match" if provider_down(od) else "get_match", None)
+        if getter is None:
+            return None
+        raw = await asyncio.to_thread(getter, match_id)
+        if not isinstance(raw, dict) or raw.get("match_id") not in (None, match_id):
+            return None
+        parsed = match_from_opendota(raw)
+        if parsed is not None:
+            parsed["match_id"] = match_id
+        return parsed
     except Exception as exc:
         log_network_error(log, f"OpenDota: не удалось получить матч {match_id}", exc, health=getattr(od, "health", None))
         return None
 
 
+MATCH_BUILD_WAIT = 1.5  # если Stratz уже ответил, не заставляем ждать необязательные предметы
+MATCH_PROVIDER_WAIT = 7.0  # предел ожидания каждого источника за полным матчем
 MATCH_REFRESH_WAIT = 6.0  # сек: «последний матч» ждёт обновление дольше обычных команд — он про свежую игру
 
 
 def _render_match_png(match: dict, tracked: dict, focus, tz: str, icons, od=None, stratz=None, storage=None) -> bytes:
     """В потоке: билды игроков (OpenDota, best-effort) + иконки героев и предметов (кэш/CDN) + рендер картинки."""
-    if od is not None:
-        enrich_match_builds(od, match)
+    # Даже без OpenDota часто есть локальные отметки покупки из Stratz.
+    enrich_match_builds(od, match)
     mine = [p for p in match["players"] if p.get("account_id") in tracked]
     restore_builds(storage, match.get("match_id"), mine)  # своим игрокам недостающие времена — из сохранённого
     persist_builds(storage, match.get("match_id"), mine)
     source = icons if icons is not None else hero_icons.shared()
     found = source.get_many(p.get("hero_id") for p in match["players"]) if source is not None else {}
     gear = item_icons.shared()
-    item_ids = [i for p in match["players"]
-                for i in (p.get("items") or []) + [p.get("neutral_item")] + (p.get("bear_items") or []) + [p.get("bear_neutral")]]
+    item_ids = [iid for row in match["players"] for iid in _build_item_ids(row)]
     found_items = gear.get_many(item_ids) if gear is not None and item_ids else {}
-    return render_match_image(match, tracked, focus, tz, found, found_items, fmt="JPEG")
+    view = dict(match, players=[with_slots(row) for row in match["players"]])
+    return render_match_image(view, tracked, focus, tz, found, found_items, fmt="JPEG")
 
 
 async def match_board(
@@ -927,6 +964,8 @@ async def match_board(
     для своих игроков показываем карточку из кэша БД. image=True — ещё и картинка (сбой рендера → только текст);
     None — по настройке чата («🖼 Отчёты»).
     """
+    if match_id is not None and not 0 < match_id < (1 << 63):
+        return MatchBoard("Некорректный ID матча.")
     tracked = {p.account_id: p.display_name for p in storage.list_players(chat_id)}
     focus = None
     cached = None
@@ -949,24 +988,45 @@ async def match_board(
 
     full = None
     warm = None
+    render_od = od
     if stratz is not None:
-        if want_image(storage, chat_id, image):  # билды для картинки берём у OpenDota параллельно со Stratz
-            warm = asyncio.create_task(asyncio.to_thread(_warm_match, od, match_id))
+        if want_image(storage, chat_id, image) and hasattr(od, "get_match"):
+            # Для картинки оба источника нужны сразу. Пустой результат прогрева тоже ответ: второй раз не запрашиваем.
+            warm = asyncio.create_task(_opendota_match(od, match_id))
         try:
-            full = await asyncio.to_thread(stratz.get_match, match_id)
+            data = await asyncio.wait_for(asyncio.to_thread(stratz.get_match, match_id), MATCH_PROVIDER_WAIT)
+            if isinstance(data, dict) and data.get("match_id") in (None, match_id):
+                players = [dict(p) for p in data.get("players") or [] if isinstance(p, dict)]
+                if players:
+                    full = dict(data, match_id=match_id, players=players)
+        except TimeoutError:
+            log.info("Stratz не успел ответить по матчу %s", match_id)
         except Exception as exc:
             log_network_error(log, f"Stratz: не удалось получить матч {match_id}", exc, health=getattr(stratz, "health", None))
-        if warm is not None:
-            await warm
-    if full is None:  # Stratz матча не знает или недоступен — полный матч берём у OpenDota
-        full = await _opendota_match(od, match_id)
-    if full is None and cached is None and name:  # матч своего игрока по id — без Stratz из кэша БД
+    if warm is not None or full is None:
+        try:
+            other = await asyncio.wait_for(warm if warm is not None else _opendota_match(od, match_id),
+                                           MATCH_BUILD_WAIT if full is not None else MATCH_PROVIDER_WAIT)
+        except TimeoutError:
+            other = None
+        if other is None:
+            render_od = None  # не блокировать рендер повторным запросом за необязательным инвентарём
+        elif full is None:
+            full = other
+        else:
+            # Счёт сторон авторитетнее суммы личных убийств; в запросе Stratz его нет.
+            for field in ("radiant_score", "dire_score"):
+                if other.get(field) is not None:
+                    full[field] = other[field]
+    if full is None and cached is None:  # по id можно найти свой матч и без указанного ника
         cached = await _build(build_match_view, storage, chat_id, name, match_id)
+        if cached is not None:
+            focus = cached["player"].account_id
     tz = storage.get_or_create_chat(chat_id).tz
     if full is not None:
         fill_plus_xp(storage, full)  # матч из OpenDota (или кэш без опыта героя): тир своих игроков — из базы
         if focus is None:
-            focus = next((p["account_id"] for p in full["players"] if p["account_id"] in tracked), None)
+            focus = next((p["account_id"] for p in full["players"] if p.get("account_id") in tracked), None)
         board = MatchBoard(render_full_match(full, tracked, focus, tz), match_id=match_id, focus=focus)
         match = full
     elif cached is not None:
@@ -979,7 +1039,7 @@ async def match_board(
         return MatchBoard(f"Матч {match_id} не найден ни в Stratz, ни в OpenDota (возможно, скрыт или ещё не появился).")
     if want_image(storage, chat_id, image):
         try:
-            board.png = await _render(_render_match_png, match, tracked, focus, tz, icons, od, stratz, storage)
+            board.png = await _render(_render_match_png, match, tracked, focus, tz, icons, render_od, stratz, storage)
             board.caption = render_match_caption(match, tracked, focus, tz)
         except Exception:
             log.exception("Не удалось нарисовать матч %s — отвечаем текстом", match_id)
@@ -1141,14 +1201,34 @@ async def season_end_board(
 
 def _fetch_lookup(od, account_id: int) -> tuple[dict, list, list]:
     """В потоке: профиль OpenDota, последние ранкед-матчи и их подробности (GPM, урон) — три запроса."""
-    profile = od.get_profile(account_id) or {}
-    matches = od.get_matches(account_id, limit=LOOKUP_GAMES)
+    profile_error = None
+    try:
+        profile = od.get_profile(account_id) or {}
+    except Exception as exc:
+        if provider_down(od):
+            raise
+        profile, profile_error = {}, exc
+    try:
+        matches = od.get_matches(account_id, limit=LOOKUP_GAMES)
+    except Exception:
+        if provider_down(od):
+            raise
+        recent = od.get_recent_matches(account_id)
+        # /recentMatches содержит также обычные игры — не смешиваем их с ранкедом.
+        matches = [m for m in recent if stats.is_ranked_lobby(m.get("lobby_type"))][:LOOKUP_GAMES]
+        if not matches:
+            raise
+        return profile, matches, recent
+    if not matches:
+        if profile_error is not None:
+            raise profile_error
+        return profile, [], []  # подробностям не к чему присоединиться
     try:
         recent = od.get_recent_matches(account_id)
     except Exception:  # подробности — не главное: без них карточка просто без GPM и урона
-        log.debug("OpenDota: нет /recentMatches игрока %s", account_id, exc_info=True)
+        log.debug("OpenDota: нет /recentMatches игрока %s", account_id)
         recent = []
-    return profile, matches or [], recent or []
+    return profile, matches, recent or []
 
 
 async def player_lookup_board(
@@ -1158,7 +1238,7 @@ async def player_lookup_board(
     и последние ранкед-игры из OpenDota. kind=None — профиль не найден (или OpenDota недоступен)."""
     member = storage.get_player_by_account_id(chat_id, account_id)
     if member is not None:
-        board = await player_board(storage, od, chat_id, str(account_id), stratz, image)
+        board = await player_board(storage, od, chat_id, member.display_name, stratz, image)
         if board is not None:
             return LookupBoard(board.text, board.png, board.caption, kind="player", account_id=account_id, tracked=True)
     if od is None or provider_down(od):
@@ -1175,7 +1255,8 @@ async def player_lookup_board(
     card = lookup_card(account_id, profile, matches, tz)
     board = LookupBoard(lookup_text(card), kind="player", account_id=account_id)
     if want_image(storage, chat_id, image):
-        board.png = await asyncio.to_thread(build_png, "карточку игрока по ID", lambda: _player_png(card))
+        board.png = await asyncio.to_thread(build_png, "карточку игрока по ID",
+                                             lambda: _player_png(card))
         if board.png is not None:
             board.caption = lookup_caption(card)
     return board
@@ -1225,16 +1306,20 @@ def player_page(storage: Storage, chat_id: int, account: str, offset: int) -> Op
     player = storage.get_player(chat_id, account)
     if player is None:
         return None
-    rows = sorted((m for m in storage.get_matches(player.id) if m.get("lobby_type") == 7),
-                  key=lambda m: m["start_time"], reverse=True)
-    offset = min(max(offset, 0), max((len(rows) - 1) // MATCH_PAGE * MATCH_PAGE, 0))
-    return player, rows[offset:offset + MATCH_PAGE], offset, len(rows)
+    rows, offset, total = storage.get_ranked_page(player.id, offset, MATCH_PAGE)
+    return player, rows, offset, total
+
+
+def history_snapshot(player_id: int, matches: list) -> str:
+    """Отпечаток одной страницы из БД. Не зависит от процесса и от догрузки предметов."""
+    ids = ",".join(str(m["match_id"]) for m in matches)
+    return hashlib.blake2s(f"{player_id}:{ids}".encode(), digest_size=6).hexdigest()
 
 
 def _match_list_png(title, subtitle, rows, badge) -> bytes:
     loader, gear = hero_icons.shared(), item_icons.shared()
     icons = loader.get_many(r["hero_id"] for r in rows) if loader is not None else {}
-    item_ids = [i for r in rows for i in (r.get("items") or []) + [r.get("neutral_item")] if i]
+    item_ids = [iid for row in rows for iid in _build_item_ids(row)]
     found_items = gear.get_many(item_ids) if gear is not None and item_ids else {}
     return render_match_list_image(title, subtitle, rows, icons, badge, item_icons=found_items)
 
@@ -1242,7 +1327,7 @@ def _match_list_png(title, subtitle, rows, badge) -> bytes:
 async def match_list_board(
     storage: Storage, chat_id: int, account: str, offset: int, current: Optional[int] = None,
     image: Optional[bool] = None,
-) -> Optional[tuple[ImageBoard, int, int, int]]:
+) -> Optional[tuple[HistoryBoard, int, int, int]]:
     """Страница матчей игрока картинкой (номер у строки = кнопка), текст — запасной вариант.
 
     Возвращает (борд, account_id, смещение, всего); None — игрока нет. Только БД, без сети.
@@ -1252,18 +1337,22 @@ async def match_list_board(
         return None
     player, matches, offset, total = page
     chat = storage.get_or_create_chat(chat_id)
-    try:  # сохранённые билды матчей страницы — иконки предметов в строках; без них список просто короче
-        builds = await asyncio.to_thread(storage.get_builds, player.account_id, [m["match_id"] for m in matches])
-    except Exception:
-        log.debug("Билды страницы матчей не прочитаны", exc_info=True)
-        builds = {}
+    builds = {}
+    draw = want_image(storage, chat_id, image)
+    if draw and matches:
+        try:  # одно чтение для всех матчей страницы, без похода к провайдеру
+            builds = await asyncio.to_thread(storage.get_builds, player.account_id, [m["match_id"] for m in matches])
+        except Exception:
+            log.debug("Билды страницы матчей не прочитаны", exc_info=True)
     rows = match_list_rows(matches, offset, chat.mmr_step, chat.tz, player.anchor_mmr is not None, current, builds)
-    board = ImageBoard(match_list_text(player.display_name, rows, offset, total))
-    if want_image(storage, chat_id, image):
+    board = HistoryBoard(match_list_text(player.display_name, rows, offset, total),
+                         snapshot=history_snapshot(player.id, matches))
+    if draw:
         subtitle = f"матчи {offset + 1}–{offset + len(rows)} из {total} · нажмите номер, чтобы открыть" if total else None
         badge = (f"СТР. {offset // MATCH_PAGE + 1}/{(total - 1) // MATCH_PAGE + 1}", ACCENT) if total else None
-        board.png = await asyncio.to_thread(build_png, "список матчей",
-                                            lambda: _match_list_png(f"Матчи · {player.display_name}", subtitle, rows, badge))
+        board.png = await asyncio.to_thread(build_png, "список матчей", lambda: _match_list_png(
+            f"Матчи · {player.display_name}", subtitle, rows, badge))
         if board.png is not None:
-            board.caption = f"📜 <b>{html.escape(player.display_name)}</b> · матчи {offset + 1}–{offset + len(rows)} из {total}"
+            span = f"матчи {offset + 1}–{offset + len(rows)} из {total}" if total else "матчей пока нет"
+            board.caption = f"📜 <b>{html.escape(player.display_name)}</b> · {span}"
     return board, player.account_id, offset, total

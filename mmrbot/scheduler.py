@@ -20,6 +20,7 @@ from aiogram.types import BufferedInputFile, InputMediaPhoto
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+from mmrbot import doubles
 from mmrbot.boards import ImageBoard
 from mmrbot.delivery import send_with_retry
 from mmrbot.health import log_network_error, provider_down
@@ -71,9 +72,14 @@ class PendingRetime:
     tz: str = "UTC"
     markup: object = None
     tries: int = 0
+    waiting: tuple[int, ...] | None = None
 
 
-async def retime_alerts(bot: Bot, pending: list, make_board, now: float) -> None:
+def _waiting_rows(event):
+    return tuple(i for i, row in enumerate(event.get("rows") or []) if alert_untimed({"rows": [row]}))
+
+
+async def retime_alerts(bot: Bot, pending: list, make_board, now: float, storage=None) -> None:
     """Обновить картинки оповещений, у которых появились тайминги. make_board(event, tz) → ImageBoard.
 
     Список правится на месте: готовые, устаревшие и недоступные (сообщение удалено) убираются. Сбой сети — повтор позже.
@@ -83,25 +89,38 @@ async def retime_alerts(bot: Bot, pending: list, make_board, now: float) -> None
             pending.remove(item)
             continue
         item.tries += 1
-        for row in item.event.get("rows") or []:  # старые пустые значения не мешают дозаполнению
-            row["item_times"] = row["shard_time"] = row["scepter_time"] = None
+        if item.waiting is None:
+            item.waiting = _waiting_rows(item.event)
+        for index in _waiting_rows(item.event):
+            # Не стираем известные времена у соседей и тайминги отдельных улучшений.
+            item.event["rows"][index]["item_times"] = None
         try:
             board = await make_board(item.event, item.tz)
         except Exception:
             log.debug("Перерисовка оповещения %s не удалась", item.message_id, exc_info=True)
             continue
-        if board.png is None or alert_untimed(item.event):
+        if board.png is None:
             continue
+        waiting = _waiting_rows(item.event)
+        if item.waiting and not set(item.waiting).difference(waiting):
+            continue  # на этой попытке новых таймингов не появилось
         try:
+            markup = item.markup
+            if markup and storage is not None:
+                markup = doubles.refreshed_markup(storage, item.chat_id, item.event["match_id"], markup)
             media = InputMediaPhoto(media=BufferedInputFile(board.png, filename="card.png"), caption=board.caption,
                                     parse_mode="HTML")
             await send_with_retry(partial(bot.edit_message_media, chat_id=item.chat_id, message_id=item.message_id,
-                                          media=media, reply_markup=item.markup))
+                                          media=media, reply_markup=markup))
         except (TelegramForbiddenError, TelegramBadRequest, TelegramMigrateToChat):
-            log.info("Оповещение %s в чате %s обновить нельзя — оставляем как есть", item.message_id, item.chat_id)
+            log.info("Оповещение %s в чате %s обновить нельзя", item.message_id, item.chat_id)
         except Exception:
             log.debug("Не удалось обновить оповещение %s", item.message_id, exc_info=True)
             continue
+        else:
+            if waiting:
+                item.waiting = waiting
+                continue
         pending.remove(item)
 
 
@@ -391,9 +410,9 @@ def setup_scheduler(
                 delivered = True
                 try:
                     sent = await send_board(bot, chat.chat_id, board, markup)
-                    if sent is not None and board.png is not None and alert_untimed(event):
-                        retime_pending.append(
-                            PendingRetime(chat.chat_id, sent.message_id, event, time.time(), chat.tz, markup))
+                    if sent is not None and board.png is not None and _waiting_rows(event):
+                        retime_pending.append(PendingRetime(chat.chat_id, sent.message_id, event, time.time(), chat.tz,
+                                                           markup))
                     # Задержка от конца игры — по ней видно, сколько матч шёл до нас от OpenDota.
                     ended = event["start_time"] + (event.get("duration") or 0)
                     log.info("Оповещение о матче %s отправлено в чат %s через %d мин после конца игры",
@@ -419,7 +438,7 @@ def setup_scheduler(
             async def make_board(event: dict, tz: str) -> ImageBoard:
                 return await alert_board(event, tz, od=od, stratz=stratz, storage=storage)
 
-            await retime_alerts(bot, retime_pending, make_board, time.time())
+            await retime_alerts(bot, retime_pending, make_board, time.time(), storage)
 
     async def presence_watch() -> None:
         """Оповещения «зашёл в Dota 2» (Steam Web API); без ключа задача не регистрируется."""

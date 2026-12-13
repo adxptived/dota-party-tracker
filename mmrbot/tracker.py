@@ -11,6 +11,7 @@ import statistics
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from collections import OrderedDict
 from dataclasses import astuple, dataclass, field
 from typing import Optional, Protocol
@@ -18,11 +19,11 @@ from typing import Optional, Protocol
 from mmrbot import party, records, stats
 from mmrbot.presence import advance
 from mmrbot.awards import compute_period_awards, compute_standings, contest_points, current_leaders, leader_changes
-from mmrbot.health import log_network_error
+from mmrbot.health import ProviderUnavailable, log_network_error
 from mmrbot.health import provider_down as _provider_down
 from mmrbot.opendota import lineup_of
 from mmrbot.ranks import mmr_rank_mismatch, rank_emoji, rank_label
-from mmrbot.storage import Chat, Player, Storage
+from mmrbot.storage import Chat, Player, Storage, fill_build_gaps
 
 log = logging.getLogger(__name__)
 
@@ -156,29 +157,58 @@ HISTORY_LIMIT_REFRESH = 200  # дальше хватает свежих матч
 STRATZ_CAP = 50  # сколько матчей дозаполнять у Stratz за один refresh (пачкой, 1–2 запроса)
 
 
+_enriching: set[tuple] = set()
+_enriching_lock = threading.Lock()
+
+
+@contextmanager
+def _enrichment_slot(storage: Storage, player: Player, provider: str):
+    """Не дублировать фоновую догрузку при пересечении опроса, бэкфилла и команды — даже в разных чатах.
+
+    Занят только этот источник и аккаунт. Догрузка необязательная: команде не нужно ждать весь бэкфилл.
+    """
+    key = (storage.db_path, player.account_id, provider)
+    with _enriching_lock:
+        owner = key not in _enriching
+        if owner:
+            _enriching.add(key)
+    try:
+        yield owner
+    finally:
+        if owner:
+            with _enriching_lock:
+                _enriching.remove(key)
+
+
 def _enrich_from_stratz(
     storage: Storage, stratz: StratzClient, player: Player, now: Optional[int] = None
-) -> None:
+) -> int:
     """Дозаполнить позицию/роль/лейн/IMP. Нет недостающих матчей — нет и запроса.
 
     Промах (Stratz ещё не разобрал матч) откладывает повтор с растущей паузой, а не сжигает попытки подряд.
     """
-    now = int(time.time()) if now is None else now
-    pending = storage.get_match_ids_without_stratz(player.id, 0, STRATZ_CAP, now=now)
-    if not pending or _provider_down(stratz):  # Stratz лежит: попытку не жжём, дозаполним после восстановления
-        return
-    try:
-        data = stratz.get_matches(player.account_id, pending, hints=storage.get_match_hints(player.id, pending))
-    except Exception as exc:
-        log_network_error(log, f"Stratz недоступен для игрока {player.account_id}, пропускаю", exc,
-                          health=getattr(stratz, "health", None))
-        return
-    for match_id in pending:
-        if match_id in data:
-            storage.update_match_stratz(player.id, match_id, data[match_id])
-    # Матч без ответа, без размера пати или без опыта Dota Plus считаем промахом — повтор с паузой, а не вечная очередь.
-    missed = [m for m in pending if (data.get(m) or {}).get("party_size") is None or (data.get(m) or {}).get("plus_xp") is None]
-    storage.mark_stratz_miss(player.id, missed, now)
+    with _enrichment_slot(storage, player, "stratz") as owner:
+        if not owner:
+            return 0
+        now = int(time.time()) if now is None else now
+        pending = storage.get_match_ids_without_stratz(player.id, 0, STRATZ_CAP, now=now)
+        if not pending or _provider_down(stratz):  # Stratz лежит: попытку не жжём, дозаполним после восстановления
+            return 0
+        try:
+            data = stratz.get_matches(player.account_id, pending, hints=storage.get_match_hints(player.id, pending))
+        except Exception as exc:
+            log_network_error(log, f"Stratz недоступен для игрока {player.account_id}, пропускаю", exc,
+                              health=getattr(stratz, "health", None))
+            return 0
+        # Ошибка отдельного запроса/алиаса — не «матч не найден». Не сжигаем попытки на них.
+        deferred = getattr(data, "deferred", set())
+        pending = [mid for mid in pending if mid not in deferred]
+        # Очередь идёт от новых матчей к старым. При записи наоборот: оценке XP доступна предыдущая игра той же пачки.
+        updates = {mid: data[mid] for mid in reversed(pending) if mid in data}
+        # Матч без ответа, без размера пати или без опыта Dota Plus считаем промахом — повтор с паузой, а не вечная очередь.
+        missed = [m for m in pending if (data.get(m) or {}).get("party_size") is None or (data.get(m) or {}).get("plus_xp") is None]
+        storage.apply_stratz_batch(player.id, updates, missed, now)
+        return len(pending)
 
 
 def backfill_stratz(storage: Storage, stratz: StratzClient, rounds: int = 6) -> int:
@@ -193,11 +223,10 @@ def backfill_stratz(storage: Storage, stratz: StratzClient, rounds: int = 6) -> 
             if _provider_down(stratz):
                 return done
             for _ in range(rounds):
-                before = len(storage.get_match_ids_without_stratz(player.id, 0, STRATZ_CAP, now=int(time.time())))
-                if not before:
+                processed = _enrich_from_stratz(storage, stratz, player)
+                done += processed
+                if processed < STRATZ_CAP:  # конец очереди или сбой; не повторяем ошибку шесть раз подряд
                     break
-                _enrich_from_stratz(storage, stratz, player)
-                done += before
     return done
 
 
@@ -234,29 +263,32 @@ def _enrich_from_opendota(
     background=True — необязательная фоновая догрузка: перед каждым запросом сверяемся с остатком
     суточного лимита клиента и останавливаемся, когда пора беречь его для опроса игр и команд.
     """
-    ids = storage.get_unenriched_match_ids(
-        player.id, _enrich_since(client=client) if since_ts is None else since_ts, cap)
-    done = 0
-    for match_id in ids:
-        if background and not _background_allowed(client):
-            break
-        if _provider_down(client):
-            break
-        done += 1
-        try:
-            details = client.get_match_player_stats(
-                match_id, player.account_id, storage.get_match_slot(player.id, match_id)
-            )
-        except Exception as exc:  # сбой/лимит — не «нет данных»: попытку не тратим и остальные матчи не дёргаем
-            log_network_error(log, f"OpenDota не ответил по матчу {match_id}, остановка прогона", exc,
-                              health=getattr(client, "health", None))
-            break
-        if not details:
-            storage.mark_enrich_miss(player.id, match_id)
-            continue
-        ps = stats.perf_score(details.get("benchmarks") or {})
-        storage.update_match_details(player.id, match_id, details, ps)
-    return done
+    with _enrichment_slot(storage, player, "opendota") as owner:
+        if not owner:
+            return 0
+        ids = storage.get_unenriched_match_ids(
+            player.id, _enrich_since(client=client) if since_ts is None else since_ts, cap)
+        done = 0
+        for match_id in ids:
+            if background and not _background_allowed(client):
+                break
+            if _provider_down(client):
+                break
+            done += 1
+            try:
+                details = client.get_match_player_stats(
+                    match_id, player.account_id, storage.get_match_slot(player.id, match_id)
+                )
+            except Exception as exc:  # сбой/лимит — не «нет данных»: попытку не тратим и остальные матчи не дёргаем
+                log_network_error(log, f"OpenDota не ответил по матчу {match_id}, остановка прогона", exc,
+                                  health=getattr(client, "health", None))
+                break
+            if not storage.has_match_details(details):
+                storage.mark_enrich_miss(player.id, match_id)
+                continue
+            ps = stats.perf_score(details.get("benchmarks") or {})
+            storage.update_match_details(player.id, match_id, details, ps)
+        return done
 
 
 def backfill_opendota(
@@ -270,8 +302,12 @@ def backfill_opendota(
     """
     done = 0
     since = None  # считаем при первом игроке: без игроков клиент не трогаем вовсе
+    seen: set[int] = set()
     for chat in storage.list_chats():
         for player in storage.list_players(chat.chat_id):
+            if player.account_id in seen:
+                continue
+            seen.add(player.account_id)
             if not _background_allowed(client) or _provider_down(client):
                 return done
             if since is None:
@@ -283,9 +319,14 @@ def backfill_opendota(
 def _store_profile(storage: Storage, player: Player, profile: dict, now: int) -> None:
     """Сохранить ранг из профиля. Пустой профиль (сбой/скрытый аккаунт) известный ранг не затирает."""
     tier, board = profile.get("rank_tier"), profile.get("leaderboard_rank")
-    if tier is None and not profile.get("personaname"):
-        tier, board = player.last_rank_tier, player.last_leaderboard_rank
     closed = profile.get("fh_unavailable")
+    if tier is None and not profile.get("personaname"):
+        if closed is None:
+            return  # пустой профиль не подтверждает ни ранг, ни свежесть
+        current = storage.get_player_by_id(player.id)
+        if current is None:
+            return
+        tier, board = current.last_rank_tier, current.last_leaderboard_rank
     storage.set_player_rank(player.id, tier, board, now, None if closed is None else bool(closed))
 
 
@@ -336,9 +377,7 @@ def refresh_items(client: OpenDotaClient) -> int:
 
 
 _ALERT_FIELDS = (
-    "items", "item_times", "neutral_item", "shard", "shard_time", "scepter", "scepter_time", "talents",
     "net_worth", "last_hits", "denies", "hero_healing", "tower_damage", "stacks", "level",
-    "bear_items", "bear_item_times", "bear_neutral",  # инвентарь медведя Лон Друида
 )
 
 
@@ -363,24 +402,49 @@ def alert_untimed(event: dict) -> bool:
                                   for r in rows for t in r.get("item_times") or [])
 
 
+def _readable_match(client, match_id: int) -> bool:
+    """Пауза на сетевые запросы не мешает читать уже загруженный свежий матч."""
+    if client is None:
+        return False
+    if not _provider_down(client):
+        return True
+    cached = getattr(client, "cached_match", None)
+    return cached is not None and cached(match_id) is not None
+
+
+def _identified(row: dict) -> bool:
+    account = row.get("account_id")
+    return type(account) is int and 0 < account < 0xFFFFFFFF
+
+
 def _enrich_rows_from_opendota(client, event: dict) -> None:
     for row in event.get("rows") or []:
-        if _provider_down(client) or not row.get("account_id"):
+        if not _readable_match(client, event.get("match_id")):
             return
+        if not _identified(row):
+            continue
         try:
-            found = client.get_match_player_stats(event["match_id"], row["account_id"])
+            slot = row.get("player_slot")
+            if type(slot) is int:
+                found = client.get_match_player_stats(event["match_id"], row["account_id"], slot)
+            else:
+                found = client.get_match_player_stats(event["match_id"], row["account_id"])
         except Exception as exc:
             log_network_error(log, f"Билд матча {event.get('match_id')} не получен", exc,
                               health=getattr(client, "health", None))
             return
-        for key in _ALERT_FIELDS:
-            if found and found.get(key) is not None and row.get(key) is None:
-                row[key] = found[key]
+        if found:
+            fill_build_gaps(row, found)
+            for key in _ALERT_FIELDS:
+                if found.get(key) is not None and row.get(key) is None:
+                    row[key] = found[key]
 
 
 def fill_alert_times_from_stratz(event: dict, stratz) -> None:
     """Времена покупок строк оповещения, которых нет у OpenDota (матч не разобран), — из журнала Stratz. Best-effort."""
-    rows = [r for r in event.get("rows") or [] if r.get("items") and (any(t is None for t in _times_of(r)) or _bear_missing(r))]
+    rows = [r for r in event.get("rows") or []
+            if _identified(r) and r.get("items")
+            and (any(t is None for t in _times_of(r)) or _bear_missing(r))]
     if not rows or stratz is None or _provider_down(stratz):
         return
     try:
@@ -389,11 +453,18 @@ def fill_alert_times_from_stratz(event: dict, stratz) -> None:
         log_network_error(log, f"Stratz: времена покупок матча {event.get('match_id')} не получены", exc,
                           health=getattr(stratz, "health", None))
         return
-    by_account = {p.get("account_id"): p for p in (match or {}).get("players") or []}
+    by_account = {}
+    for player in (match or {}).get("players") or []:
+        if not _identified(player):
+            continue
+        account = player["account_id"]
+        by_account[account] = player if account not in by_account else None  # не угадываем по дубликату
     for row in rows:
         source = by_account.get(row.get("account_id"))
         if source and source.get("bear_items") and not row.get("bear_items"):  # OpenDota медведя не знает
             row["bear_items"] = list(source["bear_items"])
+            if source.get("bear_item_slots"):
+                row["bear_item_slots"] = list(source["bear_item_slots"])
             row["bear_neutral"] = row.get("bear_neutral") or source.get("bear_neutral")
         if source and source.get("purchases"):
             row["purchases"] = source["purchases"]
@@ -417,7 +488,7 @@ def _times_of(row: dict) -> list:
 def _add_match_score(client: OpenDotaClient, event: dict) -> None:
     """Счёт матча в событие оповещения; best-effort, как и билд."""
     getter = getattr(client, "get_match_score", None)
-    if getter is None or _provider_down(client) or event.get("score"):
+    if getter is None or event.get("score") or not _readable_match(client, event.get("match_id")):
         return
     try:
         score = getter(event["match_id"])
@@ -432,7 +503,8 @@ def _add_match_score(client: OpenDotaClient, event: dict) -> None:
 from mmrbot.items import item_slug  # noqa: E402
 
 EXTRA_FIELDS = ("level", "rank_tier")  # на иконке героя: уровень и ранг игрока
-BUILD_FIELDS = ("items", "item_times", "neutral_item", "shard", "shard_time", "scepter", "scepter_time", "talents")
+BUILD_FIELDS = ("items", "item_times", "item_slots", "neutral_item", "shard", "shard_time", "scepter", "scepter_time", "talents")
+BEAR_FIELDS = ("bear_items", "bear_item_times", "bear_item_slots", "bear_neutral")
 
 
 def enrich_match_builds(client: OpenDotaClient, match: dict) -> None:
@@ -442,32 +514,30 @@ def enrich_match_builds(client: OpenDotaClient, match: dict) -> None:
     Матч не разобран (времён покупок нет) — просим OpenDota разобрать, времена появятся в следующих показах.
     """
     players = match.get("players") or []
-    if not players or _provider_down(client):
+    if not players:
         return
-    timed = any(t is not None for p in players for t in p.get("item_times") or [])
-    try:
-        builds = client.get_match_builds(match["match_id"])
-    except Exception as exc:
-        log_network_error(log, f"Билды матча {match.get('match_id')} не получены", exc,
-                          health=getattr(client, "health", None))
-        return
+    builds = {}
+    if hasattr(client, "get_match_builds") and _readable_match(client, match.get("match_id")):
+        try:
+            builds = client.get_match_builds(match["match_id"]) or {}
+        except Exception as exc:
+            log_network_error(log, f"Билды матча {match.get('match_id')} не получены", exc,
+                              health=getattr(client, "health", None))
     for player in players:
         build = builds.get(player.get("hero_id"))
         if build:
-            for key in EXTRA_FIELDS:  # уровень и ранг — не из Stratz; уже известное не затираем
+            for key in EXTRA_FIELDS:
                 if player.get(key) is None and build.get(key) is not None:
                     player[key] = build[key]
-        if timed:
-            continue  # билды с временами уже есть (матч из кэша Stratz)
-        if build:
-            player.update({key: build[key] for key in BUILD_FIELDS if key in build})
-            if build.get("bear_items") and not player.get("bear_items"):  # Stratz матча не знает — медведь из OpenDota
-                player.update({key: build.get(key) for key in ("bear_items", "bear_item_times", "bear_neutral")})
-            elif player.get("bear_items"):  # лог покупок общий на героя и медведя: датируем предметы медведя по нему
-                bought = build.get("bought") or {}
-                player["bear_item_times"] = [bought.get(item_slug(i)) for i in player["bear_items"]]
+            fill_build_gaps(player, build)
+            if player.get("bear_items") and build.get("bought"):
+                # Журнал OpenDota общий на героя и медведя. Датируем только реальные предметы, не чужие слоты.
+                ids = player["bear_items"]
+                times = [build["bought"].get(item_slug(i)) for i in ids]
+                fill_build_gaps(player, {"bear_items": ids, "bear_item_times": times})
+        # Журнал Stratz может остаться единственным источником при недоступном OpenDota.
         _fill_times_from_purchases(player)
-    if not timed and builds and not any(t is not None for p in players for t in p.get("item_times") or []):
+    if builds and not any(t is not None for p in players for t in p.get("item_times") or []):
         _request_parse(client, match.get("match_id"))
 
 
@@ -477,16 +547,22 @@ SHARD_ID, SCEPTER_ID = 609, 108  # id Aghanim's Shard и Aghanim's Scepter в Do
 def _fill_times_from_purchases(player: dict) -> None:
     """Пустые времена покупок добить из журнала Stratz (`purchases`): он есть и у неразобранного в OpenDota матча."""
     bought = player.pop("purchases", None)
-    if not bought or not player.get("items"):
+    if not bought:
         return
-    player["item_times"] = [t if t is not None else bought.get(i)
-                            for i, t in zip(player["items"], player.get("item_times") or [None] * len(player["items"]))]
-    if player.get("bear_items"):
-        have = player.get("bear_item_times") or [None] * len(player["bear_items"])
-        player["bear_item_times"] = [t if t is not None else bought.get(i) for i, t in zip(player["bear_items"], have)]
-    for key, item in (("shard_time", SHARD_ID), ("scepter_time", SCEPTER_ID)):
-        if player.get(key) is None and item in bought:
-            player[key] = bought[item]
+    for prefix in ("", "bear_"):
+        ids = player.get(prefix + "items") or []
+        have = player.get(prefix + "item_times") or []
+        if ids:
+            player[prefix + "item_times"] = [
+                have[i] if i < len(have) and have[i] is not None else bought.get(item)
+                for i, item in enumerate(ids)
+            ]
+    for upgrade, item in (("shard", SHARD_ID), ("scepter", SCEPTER_ID)):
+        if item in bought:
+            player[upgrade] = True
+            key = upgrade + "_time"
+            if player.get(key) is None:
+                player[key] = bought[item]
 
 
 def _request_parse(client: OpenDotaClient, match_id) -> None:
@@ -527,7 +603,7 @@ def detect_steam_changes(storage: Storage, client: OpenDotaClient, now: Optional
                 if profile:
                     _store_profile(storage, player, profile, now)
                     changed[player.account_id] = storage.update_player_steam(
-                        player.id, profile.get("personaname"), profile.get("avatarfull"))
+                        player.id, profile.get("personaname"), profile.get("avatarfull"), profile_ts=now)
             profile = profiles[player.account_id]
             changes = changed.get(player.account_id)
             if profile and changes and chat.notify_steam:
@@ -576,11 +652,13 @@ def detect_new_games(
                 log_network_error(log, f"Фоновое обновление игрока {player.display_name} не удалось", exc,
                                   health=getattr(client, "health", None))
             player = storage.get_player_by_account_id(chat.chat_id, player.account_id) or player
-        fresh = storage.get_unnotified_matches(player.id, now - RECENT_GAME_SEC)
+        cutoff = now - RECENT_GAME_SEC
+        fresh = storage.get_unnotified_matches(player.id, cutoff)
         # Матч, о котором чату уже сообщили (OpenDota отдал его напарнику на опрос раньше), второй раз не объявляем.
-        announced = storage.announced_match_ids(chat.chat_id, [m["match_id"] for m in fresh]) - by_match.keys()
+        snapshot = [m["match_id"] for m in fresh]
+        announced = storage.announced_match_ids(chat.chat_id, snapshot) - by_match.keys()
         fresh = [m for m in fresh if m["match_id"] not in announced]
-        storage.mark_notified(player.id, keep=None if mark else [m["match_id"] for m in fresh])
+        storage.finish_notice_scan(player.id, cutoff, snapshot if mark else list(announced))
         if not fresh:
             continue
         summary = build_player_summary(storage, chat, player, now)
@@ -603,6 +681,7 @@ def detect_new_games(
                 "gpm": match.get("gpm"), "hero_damage": match.get("hero_damage"), "position": match.get("position"),
                 "imp": match.get("imp"), "leaver_status": match.get("leaver_status"),
                 "rank_tier": player.last_rank_tier, "is_radiant": match["player_slot"] < 128,
+                "player_slot": match["player_slot"],
                 "lane_result": match.get("lane_result"), "wards": match.get("wards"), "stacks": match.get("stacks"),
                 "hero_healing": match.get("hero_healing"), "level": match.get("level"),
                 "plus_xp": match.get("plus_xp"),
@@ -890,6 +969,41 @@ def build_mmr_series(storage: Storage, chat_id: int, since_ts: Optional[int]) ->
     return result
 
 
+_MATCH_METRICS = (
+    "hero_id", "duration", "kills", "deaths", "assists", "party_size", "average_rank",
+    "gold_per_min", "xp_per_min", "last_hits", "hero_damage", "tower_damage", "hero_healing", "leaver_status",
+)
+
+
+def _valid_ranked_row(row: dict) -> bool:
+    """Не сохранять мусор в SQLite: строка вместо числа испортит все последующие сводки, даже офлайн."""
+    return (type(row.get("match_id")) is int and 0 <= row["match_id"] < (1 << 63)
+            and type(row.get("start_time")) is int and 0 <= row["start_time"] < (1 << 34)
+            and type(row.get("player_slot")) is int and row["player_slot"] in (0, 1, 2, 3, 4, 128, 129, 130, 131, 132)
+            and type(row.get("radiant_win")) in (bool, int) and row["radiant_win"] in (0, 1)
+            and all(row.get(k) is None or (type(row[k]) is int and 0 <= row[k] < (1 << 32)) for k in _MATCH_METRICS))
+
+
+def _recent_or_none(client, account_id: int) -> Optional[list[dict]]:
+    """Лёгкий путь — оптимизация; при частичном сбое пробуем основной список, но не обходим паузу API."""
+    try:
+        rows = client.get_recent_matches(account_id)
+    except Exception as exc:
+        if _provider_down(client):
+            raise
+        log_network_error(log, f"OpenDota: нет последних матчей {account_id}, сверяю список", exc,
+                          health=getattr(client, "health", None))
+        return None
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("start_time")) is not int or type(row.get("lobby_type")) is not int:
+            return None
+        if stats.is_ranked_lobby(row["lobby_type"]) and row.get("radiant_win") is not None and not _valid_ranked_row(row):
+            return None
+    return rows
+
+
 def _fetch_matches(
     storage: Storage, client: OpenDotaClient, player: Player, now: int, fast: bool = False,
 ) -> tuple[list[dict], bool, bool]:
@@ -908,8 +1022,8 @@ def _fetch_matches(
         # хватит лёгкого списка последних игр: полная выгрузка на каждом опросе жгла лимит впустую.
         checked = player.history_ts is not None and 0 <= now - player.history_ts < EMPTY_RECHECK_SEC
         if recent_fn is not None and checked:
-            recent = recent_fn(player.account_id)
-            if not any(stats.is_ranked_lobby(m.get("lobby_type")) for m in recent):
+            recent = _recent_or_none(client, player.account_id)
+            if recent is not None and not any(stats.is_ranked_lobby(m.get("lobby_type")) for m in recent):
                 return recent, False, False
         return client.get_matches(player.account_id, limit=HISTORY_LIMIT_FIRST), True, True
     if not fast and player.lineups_ts is None and storage.lineups_synced_ts(player.id) is None:
@@ -917,12 +1031,12 @@ def _fetch_matches(
     last = storage.latest_match_time(player.id)
     deep_due = player.history_ts is None or now - player.history_ts >= DEEP_SYNC_SEC
     if recent_fn is not None and not deep_due:
-        recent = recent_fn(player.account_id)
-        times = [m["start_time"] for m in recent if m.get("start_time") is not None]
-        if times and last is not None and min(times) <= last:  # выдача перекрывает сохранённое — пропусков нет
+        recent = _recent_or_none(client, player.account_id)
+        times = [m["start_time"] for m in recent or []]
+        if times and last is not None and min(times) <= last <= max(times):  # ответ не старее последней сохранённой игры
             return recent, False, False
     raw = client.get_matches(player.account_id, limit=HISTORY_LIMIT_REFRESH)
-    times = [m["start_time"] for m in raw if m.get("start_time") is not None]
+    times = [m["start_time"] for m in raw if isinstance(m, dict) and type(m.get("start_time")) is int]
     if len(raw) >= HISTORY_LIMIT_REFRESH and last is not None and min(times, default=0) > last:
         return client.get_matches(player.account_id, limit=HISTORY_LIMIT_FIRST), True, True  # разрыв больше 200 игр
     return raw, True, False
@@ -1009,13 +1123,22 @@ def _refresh_player_impl(
     # Храним ВСЮ ранкед-историю (для героев/позиций/матчей за любой период). Окно «с момента
     # добавления» применяется только в лидерборде (build_player_summary).
     raw_matches, deep, full = _fetch_matches(storage, client, player, now, fast)
-    fresh = [
-        _normalize(m)
-        for m in raw_matches
-        if stats.is_ranked_lobby(m.get("lobby_type"))
-        and m.get("radiant_win") is not None  # исход неизвестен → не считаем матч
-    ]
+    fresh = []
+    incomplete = False
+    for row in raw_matches:
+        if not isinstance(row, dict) or type(row.get("lobby_type")) is not int:
+            incomplete = True
+            continue
+        if not stats.is_ranked_lobby(row["lobby_type"]) or row.get("radiant_win") is None:
+            continue  # игра ещё не закончилась или не ранкед
+        if not _valid_ranked_row(row):
+            incomplete = True
+            continue
+        fresh.append(_normalize(row))
     inserted = storage.add_matches(player.id, fresh)
+    if incomplete:
+        # Валидные матчи сохраняем, но дату успешной сверки не сдвигаем: на следующем опросе нужна повторная попытка.
+        raise ProviderUnavailable("OpenDota: неполная история матчей")
     storage.touch_player(player.id, now, deep=deep)
     if full:  # вся история пришла списком матчей — вместе с составами команд; повторять выгрузку не нужно
         storage.mark_lineups_synced(player.id, now)
@@ -1442,16 +1565,12 @@ def build_together(storage: Storage, chat_id: int) -> dict:
     }
 
 
-_STORED_KEYS = ("items", "item_times", "neutral_item", "shard", "shard_time", "scepter", "scepter_time", "talents",
-                "bear_items", "bear_item_times", "bear_neutral")
-
-
 def persist_builds(storage, match_id, rows: list) -> None:
     """Сохранить билды игроков (строки с account_id и items) в БД. Best-effort: сбой БД не ломает показ."""
     if storage is None:
         return
     for row in rows or []:
-        if row.get("account_id") and row.get("items"):
+        if _identified(row) and row.get("items"):
             try:
                 storage.save_build(row["account_id"], match_id, row)
             except Exception:
@@ -1466,28 +1585,13 @@ def restore_builds(storage, match_id, rows: list) -> None:
     if storage is None:
         return
     for row in rows or []:
-        account_id = row.get("account_id")
-        if not account_id:
+        if not _identified(row):
             continue
         try:
-            saved = storage.get_builds(account_id, [match_id]).get(match_id)
+            saved = storage.get_builds(row["account_id"], [match_id]).get(match_id)
         except Exception:
             log.debug("Билд матча %s не прочитан", match_id, exc_info=True)
-            return
-        if not saved:
             continue
-        if not row.get("items"):
-            row.update({key: saved[key] for key in _STORED_KEYS if saved.get(key) is not None})
+        if not saved or (row.get("items") and row["items"] != saved.get("items")):
             continue
-        if row["items"] != saved.get("items"):
-            continue
-        if saved.get("bear_items") and not row.get("bear_items"):
-            row.update({key: saved.get(key) for key in ("bear_items", "bear_item_times", "bear_neutral")})
-        have = row.get("item_times") or [None] * len(row["items"])
-        old = saved.get("item_times") or []
-        row["item_times"] = [t if t is not None else (old[i] if i < len(old) else None) for i, t in enumerate(have)]
-        for key in ("shard_time", "scepter_time"):
-            if row.get(key) is None and saved.get(key) is not None:
-                row[key] = saved[key]
-        if not row.get("talents") and saved.get("talents"):
-            row["talents"] = saved["talents"]
+        fill_build_gaps(row, saved)

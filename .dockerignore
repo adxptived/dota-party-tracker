@@ -13,3 +13,10 @@ __pycache__/
 venv/
 .pytest_cache/
 .ruff_cache/
+.vps/
+.env.*
+*.sqlite*
+*.log
+.claude/
+samples/
+avatars/

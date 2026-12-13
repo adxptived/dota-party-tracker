@@ -12,10 +12,12 @@ from __future__ import annotations
 from typing import Optional
 
 from mmrbot import cards
+from mmrbot.alert_image import streak_word
 from mmrbot.cards import (
     ACCENT, BG, FG, GOLD, ICON_H, ICON_W, LOSS, MUTED, PAD, PANEL, WIDTH, WIN, clean, draw_text, signed,
 )
 from mmrbot.formatting import plural_games
+from mmrbot.heroes import hero_name
 
 HEADER_H = 190
 TILE_H = 112
@@ -38,7 +40,7 @@ def render_player_image(card: dict, icons: Optional[dict] = None, avatars: Optio
     """Карточка игрока → PNG-байты. icons: {hero_id: байты}; avatars: {url: байты}; нет данных — заглушки/пропуск блока."""
     icons, avatars = icons or {}, avatars or {}
     tone = _tone(card)
-    canvas = cards.Canvas(2600, accent=tone)
+    canvas = cards.Canvas(2600 + 32 * len(card.get('warnings') or []), accent=tone)
     img, draw = canvas.img, canvas.draw
     y = PAD
 
@@ -56,8 +58,9 @@ def render_player_image(card: dict, icons: Optional[dict] = None, avatars: Optio
                        tile.get("sub"), tile.get("color") or FG, value_size=32, fill=PANEL)
         y += TILE_H + GAP
 
-    if card.get("series") or card.get("form") or card.get("split") or card.get("facts"):
-        y = _draw_trend_row(img, draw, y, card) + GAP
+    series = [v for v in card.get("series") or [] if cards.finite(v) is not None]
+    if series or card.get("form") or card.get("split") or card.get("facts"):
+        y = _draw_trend_row(img, draw, y, dict(card, series=series)) + GAP
 
     heroes, last = card.get("heroes") or [], card.get("last_game")
     if heroes or last:
@@ -128,8 +131,8 @@ def _draw_header(img, draw, y: int, card: dict, avatars: dict, tone: str = GOLD)
     rank_text = clean(card.get("rank_text")) or "Без ранга"
     streak = card.get("streak")
     chip_text = None
-    if streak and streak[1] >= 2:
-        chip_text = f"{'▲' if streak[0] == 'W' else '▼'} {streak[1]} подряд"
+    if isinstance(streak, (tuple, list)) and len(streak) == 2 and (word := streak_word(*streak)):
+        chip_text = f"{streak[1]} {word} подряд"
     chip_w = cards.text_width(chip_text, 20, True, False) + 28 + 20 if chip_text else 0
     rank_room = room - 72
     if chip_text and rank_room - chip_w < 140:  # серия не помещается рядом с рангом — ранг важнее
@@ -187,39 +190,53 @@ def _draw_trend_row(img, draw, y: int, card: dict) -> int:
 
 
 def _draw_heroes_row(img, draw, y: int, heroes: list, last: Optional[dict], icons: dict) -> int:
-    h = 56 + max(len(heroes), 1) * HERO_ROW_H + 12
+    h = 56 + min(max(len(heroes), 1), 3) * HERO_ROW_H + 12
+    if last:
+        stats = [cell for cell in last.get("stats") or [] if len(cell) >= 2 and cell[1] not in (None, "")][:3]
+        # При одном-двух героях высоту определяет правая колонка: портрет, уровни, K/D/A и детали.
+        portrait_h = ICON_H + cards.hero_badges_height(last.get("level"), last.get("plus_xp"))
+        detail_h = 78 if stats else 20
+        h = max(h, 56 + 4 + portrait_h + 91 + detail_h)
     x0, y0 = _section(img, draw, (PAD, y, PAD + LEFT_W, y + h), "Топ героев")
     for i, hero in enumerate(heroes[:3]):
         top = y0 + i * HERO_ROW_H
-        cards.paste(img, cards.hero_icon(icons.get(hero["hero_id"]), hero["hero_id"]), x0, top + (HERO_ROW_H - ICON_H) / 2 - 4)
+        hero_id = hero.get("hero_id")
+        cards.paste(img, cards.hero_icon(icons.get(hero_id), hero_id), x0, top + (HERO_ROW_H - ICON_H) / 2 - 4)
         tx = x0 + ICON_W + 20
-        draw_text(draw, (tx, top + 22), clean(hero["name"]), 26, FG, bold=True, anchor="lm", max_w=PAD + LEFT_W - 24 - 190 - tx,
+        draw_text(draw, (tx, top + 22), clean(hero.get("name")) or hero_name(hero_id), 26, FG, bold=True, anchor="lm", max_w=PAD + LEFT_W - 24 - 190 - tx,
                   shrink=20)
-        line = f"{plural_games(hero['games'])} · {hero['wins']}–{hero['games'] - hero['wins']}"
+        games, wins = hero.get("games") or 0, hero.get("wins") or 0
+        line = f"{plural_games(games)} · {wins}–{games - wins}"
         if isinstance(hero.get("kda"), (int, float)):
             line += f" · KDA {hero['kda']:.1f}"
         draw_text(draw, (tx, top + 52), line, 20, MUTED, anchor="lm", max_w=PAD + LEFT_W - 24 - 90 - tx, shrink=17)
         right = PAD + LEFT_W - 24
-        cards.winrate_bar(img, (right - 170, top + 14, right, top + 26), hero["wins"], hero["games"] - hero["wins"])
-        draw_text(draw, (right, top + 52), f"{round(hero['winrate'] * 100)}%", 24, FG, bold=True, anchor="rm")
+        cards.winrate_bar(img, (right - 170, top + 14, right, top + 26), wins, games - wins)
+        ratio = cards.finite(hero.get("winrate"))
+        if ratio is None and games:
+            ratio = wins / games
+        if ratio is not None:
+            draw_text(draw, (right, top + 52), f"{ratio:.0%}", 24, FG, bold=True, anchor="rm")
 
     rx = PAD + LEFT_W + GAP
     x1, y1 = _section(img, draw, (rx, y, rx + RIGHT_W, y + h), "Последняя игра")
     if last:
-        cards.paste(img, cards.hero_icon(icons.get(last["hero_id"]), last["hero_id"]), x1, y1 + 4)
-        cards.hero_badges(img, draw, x1, y1 + 4, ICON_W, ICON_H, last.get("level"), last.get("plus_xp"))
-        draw_text(draw, (x1 + ICON_W + 20, y1 + 18), clean(last["name"]), 24, FG, bold=True, anchor="lm",
+        hero_id = last.get("hero_id")
+        cards.paste(img, cards.hero_icon(icons.get(hero_id), hero_id), x1, y1 + 4)
+        cards.portrait_levels(img, draw, x1, y1 + 4, ICON_W, ICON_H, last.get("level"), last.get("plus_xp"))
+        draw_text(draw, (x1 + ICON_W + 20, y1 + 18), clean(last.get("name")) or hero_name(hero_id), 24, FG,
+                  bold=True, anchor="lm",
                   max_w=RIGHT_W - ICON_W - 70, shrink=18)
-        cards.chip(img, draw, x1 + ICON_W + 20, y1 + 52, "победа" if last.get("won") else "поражение",
-                   WIN if last.get("won") else LOSS, size=18, pad=12, base=PANEL)
+        if last.get("won") is not None:
+            cards.chip(img, draw, x1 + ICON_W + 20, y1 + 52, "победа" if last["won"] else "поражение",
+                       WIN if last["won"] else LOSS, size=18, pad=12, base=PANEL)
         if last.get("when"):
             draw_text(draw, (rx + RIGHT_W - 24, y + 28), clean(last["when"]), 18, MUTED, anchor="rm")
-        stats = [cell for cell in last.get("stats") or [] if cell[1]][:3]
         # K/D/A и подпись под ним — по центру оставшегося места; под ними — ячейки подробностей, если они есть
-        bottom = y + h - (78 if stats else 20)
-        centre = (y1 + 4 + ICON_H + bottom) / 2
-        cards.kda(draw, rx + RIGHT_W / 2, centre - 12, last["kills"], last["deaths"], last["assists"], 48)
-        ratio = f"KDA {last['kda']:.1f}" if isinstance(last.get("kda"), (int, float)) else "K / D / A"
+        bottom = y + h - detail_h
+        centre = (y1 + 4 + portrait_h + bottom) / 2
+        cards.kda(draw, rx + RIGHT_W / 2, centre - 12, last.get("kills"), last.get("deaths"), last.get("assists"), 48)
+        ratio = f"KDA {last['kda']:.1f}" if cards.finite(last.get("kda")) is not None else "K / D / A"
         draw_text(draw, (rx + RIGHT_W / 2, centre + 32), ratio, 20, MUTED, anchor="mm")
         if stats:
             img.paste(cards.mix(PANEL, "#ffffff", 0.07), (round(x1), round(y + h - 76), round(rx + RIGHT_W - 24), round(y + h - 75)))
@@ -231,7 +248,8 @@ def _draw_heroes_row(img, draw, y: int, heroes: list, last: Optional[dict], icon
 
 def _draw_recent(img, draw, y: int, games: list, icons: dict, show_delta: bool = True) -> int:
     """Лента последних игр слева направо от новой к старой: иконка героя, исход и ±MMR, K/D/A, длительность и дата."""
-    h = RECENT_H
+    badges = max((cards.hero_badges_height(g.get("level"), g.get("plus_xp"), 12) for g in games), default=0)
+    h = RECENT_H + badges
     x0, y0 = _section(img, draw, (PAD, y, WIDTH - PAD, y + h), "Последние игры")
     draw_text(draw, (WIDTH - PAD - 24, y + 28), "новые слева", 18, MUTED, anchor="rm")
     gap = 12
@@ -240,24 +258,24 @@ def _draw_recent(img, draw, y: int, games: list, icons: dict, show_delta: bool =
     icon_h = round(icon_w * 9 / 16)
     for i, game in enumerate(games):
         left = x0 + i * (col_w + gap)
-        won = bool(game.get("won"))
-        color = WIN if won else LOSS
+        won = game.get("won")
+        color = (WIN if won else LOSS) if won is not None else MUTED
         fill = cards.mix(PANEL, color, 0.07)
         bottom = y + h - 18
         cards.panel(img, (left, y0, left + col_w, bottom), fill, radius=cards.R_TILE, outline=cards.mix(fill, color, 0.3))
         cx = left + col_w / 2
         cards.paste(img, cards.hero_icon(icons.get(game.get("hero_id")), game.get("hero_id"), icon_w, icon_h, 8),
                     left + 12, y0 + 12)
-        cards.hero_badges(img, draw, left + 12, y0 + 12, icon_w, icon_h, game.get("level"), game.get("plus_xp"),
-                          level_r=12, plus_size=40, overhang=8)
-        line_y = y0 + 12 + icon_h + 22
-        result = "ПОБЕДА" if won else "ПОРАЖЕНИЕ"
+        cards.portrait_levels(img, draw, left + 12, y0 + 12, icon_w, icon_h, game.get("level"), game.get("plus_xp"),
+                          level_r=12)
+        line_y = y0 + 12 + icon_h + badges + 22
+        result = ("ПОБЕДА" if won else "ПОРАЖЕНИЕ") if won is not None else "НЕТ ИСХОДА"
         delta = game.get("delta") if show_delta else None
         if delta is not None:
             text = signed(delta) + (" ×2" if game.get("double_down") else "")
             draw_text(draw, (left + col_w - 12, line_y), text, 18, color, bold=True, anchor="rm", track=False)
             draw_text(draw, (left + 12, line_y), result, 15, color, bold=True, anchor="lm",
-                      max_w=col_w - 30 - cards.text_width(text, 18, True, False))
+                      max_w=col_w - 30 - cards.text_width(text, 18, True, False), track=False, shrink=13)
         else:
             draw_text(draw, (cx, line_y), result, 16, color, bold=True, anchor="mm")
         cards.kda(draw, cx, line_y + 34, game.get("kills"), game.get("deaths"), game.get("assists"), 26)

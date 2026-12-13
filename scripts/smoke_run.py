@@ -8,6 +8,7 @@ import logging
 
 from aiogram import Bot, Dispatcher
 
+from mmrbot.access import ChatGateMiddleware
 from mmrbot.bot import router
 from mmrbot.config import load_config
 from mmrbot.opendota import OpenDota
@@ -20,7 +21,7 @@ RUN_SECONDS = 7
 async def run() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     config = load_config()
-    storage = Storage(config.db_path)
+    storage = Storage(config.db_path, allowed_chats=config.allowed_chats)
     od = OpenDota(api_key=config.opendota_api_key)
     bot = Bot(config.bot_token)
 
@@ -30,6 +31,11 @@ async def run() -> None:
     dp = Dispatcher()
     dp["storage"] = storage
     dp["od"] = od
+    dp["allowed_chats"] = config.allowed_chats
+    dp["owner_user_ids"] = config.owner_user_ids
+    gate = ChatGateMiddleware(config.allowed_chats, storage)
+    dp.message.outer_middleware(gate)
+    dp.callback_query.outer_middleware(gate)
     dp.include_router(router)
 
     scheduler = setup_scheduler(bot, storage, od)

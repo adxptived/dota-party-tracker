@@ -8,6 +8,8 @@ from __future__ import annotations
 from typing import Optional
 
 from mmrbot import cards
+from mmrbot.heroes import hero_name
+from mmrbot.heroes_image import game_results
 from mmrbot.cards import ACCENT, FG, LOSS, MUTED, PAD, PANEL, WIDTH, WIN, clean, draw_text
 
 GAP = cards.GAP
@@ -37,15 +39,20 @@ def _block(img, draw, x: int, y: int, title: str, hint: str, color: str, rows: l
         mid = y + HEAD_H + i * ROW_H + ROW_H / 2 - 4
         if i:
             img.paste(cards.mix(PANEL, "#ffffff", 0.05), (x + 22, round(mid - ROW_H / 2), x + COL_W - 22, round(mid - ROW_H / 2) + 1))
-        cards.paste(img, cards.hero_icon(icons.get(row["hero_id"]), row["hero_id"], ICON_W, ICON_H, 8), x + 22, mid - ICON_H / 2)
+        hid = row.get("hero_id")
+        cards.paste(img, cards.hero_icon(icons.get(hid), hid, ICON_W, ICON_H, 8), x + 22, mid - ICON_H / 2)
         right = x + COL_W - 22
-        pct = f"{round(row['winrate'] * 100)}%"
-        draw_text(draw, (right, mid), pct, 26, cards.winrate_color(row["winrate"]), bold=True, anchor="rm")
+        _, wins, losses, rate = game_results(row)
+        pct = f"{round(rate * 100)}%" if rate is not None else "—"
+        color = cards.winrate_color(rate) if rate is not None else MUTED
+        draw_text(draw, (right, mid), pct, 26, color, bold=True, anchor="rm", max_w=79, shrink=22)
         score_x = right - 86
-        draw_text(draw, (score_x, mid), f"{row['wins']}–{row['losses']}", 22, MUTED, anchor="rm")
+        score = f"{wins}–{losses}" if wins is not None else "—"
+        score_w = min(148, cards.text_width(score, 22))
+        draw_text(draw, (score_x, mid), score, 22, MUTED, anchor="rm", max_w=score_w, shrink=18)
         name_x = x + 22 + ICON_W + 16
-        draw_text(draw, (name_x, mid), clean(row.get("name")) or "?", 24, FG, bold=True, anchor="lm",
-                  max_w=score_x - cards.text_width(f"{row['wins']}–{row['losses']}", 22) - 16 - name_x)
+        draw_text(draw, (name_x, mid), clean(row.get("name")) or hero_name(hid), 24, FG, bold=True, anchor="lm",
+                  max_w=score_x - score_w - 16 - name_x, shrink=19)
 
 
 def render_matchups_image(view: dict, icons: Optional[dict] = None, note: Optional[str] = None) -> bytes:

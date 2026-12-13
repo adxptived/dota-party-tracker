@@ -39,3 +39,16 @@ async def send_with_retry(
             log.info("Сбой отправки в Telegram (%s) — повтор %d из %d", type(exc).__name__, attempt + 1, attempts)
             await sleep(1.5 * attempt)
     raise RuntimeError("unreachable")  # pragma: no cover — цикл всегда возвращает результат или поднимает исключение
+
+
+async def send_interactive(call: Callable[[], Awaitable[T]]) -> T:
+    """Только явный отказ 429: при неизвестном сетевом исходе повтор может удвоить сообщение."""
+    for attempt in range(ATTEMPTS):
+        try:
+            return await call()
+        except TelegramRetryAfter as exc:
+            wait = float(exc.retry_after or 1)
+            if wait > MAX_WAIT or attempt + 1 == ATTEMPTS:
+                raise
+            await asyncio.sleep(max(0, wait) + 0.25)
+    raise RuntimeError("unreachable")  # pragma: no cover

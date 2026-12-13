@@ -15,11 +15,21 @@ ROW_H, ROW_GAP = 96, cards.ROW_GAP
 HEAD_ROW_H = 36
 AVATAR = 64
 NAME_X = PAD + 78 + AVATAR + 16
-NAME_MAX_W = 270
+NAME_MAX_W = 360  # используем свободное место до индекса для длинных никнеймов
 INDEX_X = 640
 CELL_X = (790, 925, 1060, 1180)
 COLUMNS = ("ПЕРФ", "ВИНРЕЙТ", "KDA", "GPM")
 BAR_W = 100
+
+
+def _metric(value) -> str:
+    """Строки уже могут содержать форматированный процент; числовой ноль не пуст."""
+    if not isinstance(value, str) and cards.finite(value) is None:
+        return ""
+    text = clean(value)
+    if text.rstrip("%").lower().lstrip("+−-") in ("nan", "inf", "infinity", "—"):
+        return ""
+    return text
 
 
 def _rank_color(rank: Optional[int], size: int) -> str:
@@ -60,25 +70,37 @@ def render_compare_image(rows: list, avatars: Optional[dict] = None, note: Optio
 
 def _draw_row(img, draw, y: int, place: int, row: dict, size: int, avatars: dict) -> None:
     cards.panel(img, (PAD, y, WIDTH - PAD, y + ROW_H), PANEL, radius=cards.R_CARD)
-    if place == 1:
+    power = cards.finite(row.get("power"))
+    if power is not None and not 0 <= power <= 1:
+        power = None
+    current = row.get("power_rank", place)
+    if type(current) is int and 1 <= current <= size:
+        place = current
+    if place == 1 and power is not None:
         cards.edge_stripe(img, PAD, y, y + ROW_H, GOLD)
     mid = y + ROW_H / 2
-    cards.place_badge(img, draw, PAD + 44, mid, place)
+    if power is not None:
+        cards.place_badge(img, draw, PAD + 44, mid, place)
+    else:
+        draw_text(draw, (PAD + 44, mid), "—", 22, MUTED, anchor="mm")
     name = clean(row.get("name")) or "Игрок"
     cards.paste(img, cards.avatar(avatars.get(row.get("avatar")), name, AVATAR), PAD + 78, mid - AVATAR / 2)
-    draw_text(draw, (NAME_X, mid - 16), name, 28, FG, bold=True, anchor="lm", max_w=NAME_MAX_W)
-    cards.paste(img, cards.rank_badge(row.get("rank_tier"), 32), NAME_X, mid + 2)
+    draw_text(draw, (NAME_X, mid - 16), name, 28, FG, bold=True, anchor="lm", max_w=NAME_MAX_W, shrink=22)
+    tier = row.get("rank_tier")
+    cards.paste(img, cards.rank_badge(tier if type(tier) is int and 0 <= tier <= 89 else None, 32), NAME_X, mid + 2)
     draw_text(draw, (NAME_X + 42, mid + 18), clean(row.get("rank_text")), 20, MUTED, anchor="lm", max_w=NAME_MAX_W - 42)
 
-    power = row.get("power")
-    draw_text(draw, (INDEX_X, mid - 12), clean(row.get("index_text")) or "—", 38, GOLD if place == 1 else FG, bold=True, anchor="mm")
+    index = _metric(row.get("index_text")) or (f"{power * 100:.0f}" if power is not None else "—")
+    draw_text(draw, (INDEX_X, mid - 12), index, 38, GOLD if place == 1 and power is not None else FG,
+              bold=True, anchor="mm", max_w=138, shrink=24)
     if power is not None:
         cards.bar(img, (INDEX_X - BAR_W / 2, mid + 20, INDEX_X + BAR_W / 2, mid + 30), max(0.0, min(1.0, power)), ACCENT)
 
     cells = row.get("cells") or []
-    for x, cell in zip(CELL_X, cells):
-        value, rank = cell.get("value"), cell.get("rank")
-        draw_text(draw, (x, mid - 10), clean(value) if value else "—", 30, FG if value else MUTED, bold=bool(value), anchor="mm",
-                  max_w=124)
-        if value and rank:
+    for i, x in enumerate(CELL_X):
+        cell = cells[i] if i < len(cells) and isinstance(cells[i], dict) else {}
+        value, rank = _metric(cell.get("value")), cell.get("rank")
+        draw_text(draw, (x, mid - 10), value or "—", 30, FG if value else MUTED, bold=bool(value),
+                  anchor="mm", max_w=112, shrink=20)
+        if value and type(rank) is int and 1 <= rank <= size:
             draw_text(draw, (x, mid + 24), f"#{rank}", 22, _rank_color(rank, size), bold=rank == 1 or rank == size, anchor="mm")

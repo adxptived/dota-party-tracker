@@ -48,6 +48,7 @@ class ProviderHealth:
         self._fails = 0  # подряд идущие неудачи (определяют длину паузы)
         self._since: Optional[float] = None  # wall: когда сервис «лёг» (или упёрся в лимит)
         self._last_ok: Optional[float] = None  # wall: последний успешный ответ
+        self._probe_owner: Optional[threading.Thread] = None
         self._probe_started: Optional[float] = None  # monotonic: пробная попытка в полёте
         self._log_claimed = False
 
@@ -69,6 +70,7 @@ class ProviderHealth:
                 return False  # проба уже в полёте
             self._state = "probing"
             self._probe_started = now
+            self._probe_owner = threading.current_thread()
             return True
 
     def available(self) -> bool:
@@ -98,12 +100,18 @@ class ProviderHealth:
     def success(self) -> None:
         """Ответ получен: сервис жив, пауза сброшена."""
         with self._lock:
+            if self._probe_owner is not None and self._probe_owner is not threading.current_thread():
+                return  # старый запрос не закрывает пробу другого потока
+            # Ответ параллельного запроса не отменяет уже объявленную паузу (особенно Retry-After).
+            if self._state in ("down", "limited") and self._clock() < self._blocked_until:
+                return
             was_down = self._state in ("down", "probing")
             since = self._since
             self._state = "up"
             self._fails = 0
             self._blocked_until = 0.0
             self._probe_started = None
+            self._probe_owner = None
             self._since = None
             self._log_claimed = False
             self._last_ok = self._wall()
@@ -112,18 +120,23 @@ class ProviderHealth:
             lasted = f"лежал {_duration(wall_now - since)}" if since is not None else "был недоступен"
             log.info("%s снова доступен (%s)", self.name, lasted)
 
-    def failure(self, exc: Optional[BaseException] = None) -> None:
+    def failure(self, exc: Optional[BaseException] = None, *, retry_after: float = 0.0) -> None:
         """Сетевой сбой или 5xx: пауза (растёт с каждой неудачной пробой, потолок max_pause)."""
         with self._lock:
             now = self._clock()
+            if self._probe_owner is not None and self._probe_owner is not threading.current_thread():
+                return
             if self._state == "down" and now < self._blocked_until:
+                self._blocked_until = max(self._blocked_until, now + min(retry_after, self.max_pause))
                 return  # «запоздавший» параллельный запрос того же сбоя — не раздуваем паузу
             first = self._state not in ("down", "probing")
             self._fails += 1
-            pause = min(self.base_pause * (2 ** (self._fails - 1)), self.max_pause)
+            backoff = self.base_pause * (2 ** min(self._fails - 1, 30))
+            pause = min(max(backoff, retry_after), self.max_pause)
             self._state = "down"
-            self._blocked_until = now + pause
+            self._blocked_until = max(self._blocked_until, now + pause)
             self._probe_started = None
+            self._probe_owner = None
             self._log_claimed = False
             if first or self._since is None:
                 self._since = self._wall()
@@ -136,10 +149,15 @@ class ProviderHealth:
     def limit(self, seconds: float) -> None:
         """Лимит запросов (429): не ходим seconds секунд; после паузы пробной попытки не нужно."""
         with self._lock:
-            if self._state in ("down", "probing"):
-                return  # недоступность важнее лимита
             now = self._clock()
+            if self._state == "down" and now < self._blocked_until:
+                self._blocked_until = max(self._blocked_until, now + seconds)
+                return
+            # Ответ 429 на пробу означает, что сеть уже ожила, но запросы ещё ограничены.
             self._state = "limited"
+            self._probe_started = None
+            self._probe_owner = None
+            self._fails = 0
             self._blocked_until = max(self._blocked_until, now + max(seconds, 0.0))
             if self._since is None:
                 self._since = self._wall()
@@ -147,7 +165,9 @@ class ProviderHealth:
     def release(self) -> None:
         """Отдать пробную попытку, если запрос закончился ни успехом, ни сетевым сбоем."""
         with self._lock:
-            self._probe_started = None
+            if self._probe_owner is threading.current_thread():
+                self._probe_started = None
+                self._probe_owner = None
 
     # -- наблюдаемость ------------------------------------------------------------------------
 

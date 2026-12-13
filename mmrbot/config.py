@@ -1,6 +1,7 @@
 """Конфигурация из окружения/.env."""
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Optional
@@ -49,7 +50,10 @@ def _chat_ids(raw: str) -> frozenset:
         if not token:
             continue
         try:
-            ids.add(int(token))
+            value = int(token)
+            if not -(1 << 63) <= value < (1 << 63) or value == 0:
+                raise ValueError
+            ids.add(value)
         except ValueError:
             raise RuntimeError(f"ALLOWED_CHATS: «{token}» — не числовой ID чата.") from None
     return frozenset(ids)
@@ -67,7 +71,10 @@ def _user_ids(raw: str) -> frozenset:
         if not token:
             continue
         try:
-            result.add(int(token))
+            value = int(token)
+            if not 0 < value < (1 << 63):
+                raise ValueError
+            result.add(value)
         except ValueError:
             raise RuntimeError(f"OWNER_USER_IDS: «{token}» — не числовой Telegram ID.") from None
     return frozenset(result)
@@ -93,7 +100,8 @@ def _int_env(name: str, default: int) -> int:
 
 def _float_env(name: str, default: float) -> float:
     try:
-        return max(0.0, float(os.getenv(name, default)))
+        value = float(os.getenv(name, default))
+        return max(0.0, value) if math.isfinite(value) else default
     except ValueError:
         return default
 
@@ -141,7 +149,7 @@ def load_config() -> Config:
         default_mmr_step=min(200, max(1, _int_env("DEFAULT_MMR_STEP", DEFAULT_MMR_STEP))),
         default_tz=_tz_env("DEFAULT_TZ", DEFAULT_TZ),
         allowed_chats=_chat_ids(os.getenv("ALLOWED_CHATS", "")),
-        owner_user_ids=_user_ids(os.getenv("OWNER_USER_IDS", "1218180988")),
+        owner_user_ids=_user_ids(os.getenv("OWNER_USER_IDS", "")),
         max_players=max(1, _int_env("MAX_PLAYERS", 16)),
         command_refresh_wait=_float_env("COMMAND_REFRESH_WAIT", 4.0),
         opendota_proxy=_proxy_env("OPENDOTA_PROXY"),

@@ -19,14 +19,20 @@ BATCH = 100
 def parse_in_dota(data: dict, account_ids: list[int]) -> dict[int, Optional[bool]]:
     """{account_id: True (в Dota) | False | None (профиль закрыт / Steam не вернул игрока)}."""
     result: dict[int, Optional[bool]] = {a: None for a in account_ids}
-    for player in (data.get("response") or {}).get("players") or []:
+    response = data.get("response") if isinstance(data, dict) else None
+    players = response.get("players") if isinstance(response, dict) else None
+    for player in players if isinstance(players, list) else ():
+        if not isinstance(player, dict) or type(player.get("steamid")) not in (int, str):
+            continue
         try:
             account_id = int(player["steamid"]) - STEAMID64_BASE
-        except (KeyError, TypeError, ValueError):
+        except (TypeError, ValueError):
             continue
         if account_id not in result or player.get("communityvisibilitystate") != 3:
             continue
-        result[account_id] = str(player.get("gameid", "")) == DOTA_APP_ID
+        game = player.get("gameid", 0)
+        if type(game) in (int, str) and str(game).isdecimal():
+            result[account_id] = str(game) == DOTA_APP_ID
     return result
 
 
@@ -37,6 +43,7 @@ class Steam:
         self.timeout = timeout
 
     def get_in_dota(self, account_ids: list[int]) -> dict[int, Optional[bool]]:
+        account_ids = list(dict.fromkeys(account_ids))
         result: dict[int, Optional[bool]] = {}
         for i in range(0, len(account_ids), BATCH):
             chunk = account_ids[i:i + BATCH]
@@ -49,6 +56,10 @@ class Steam:
                 resp.raise_for_status()
                 result.update(parse_in_dota(resp.json(), chunk))
             except Exception as exc:
+                if result:
+                    # Сохраняем проверенные аккаунты. Неуспешная пачка не значит «вышли из игры».
+                    result.update(dict.fromkeys(account_ids[i:]))
+                    break
                 # В тексте requests-ошибок бывает полный URL с ключом — наружу отдаём только тип сбоя.
                 raise RuntimeError(f"Steam API недоступен ({type(exc).__name__})") from None
         return result

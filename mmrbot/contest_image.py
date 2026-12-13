@@ -14,7 +14,7 @@ from mmrbot import cards
 from mmrbot.cards import ACCENT, FG, LOSS, MUTED, PAD, PANEL, PANEL_HI, PLACE_COLORS, WIDTH, clean, draw_text
 
 MAX_TABLE = 8  # игроков в общем зачёте (подиум + строки под ним)
-MAX_NOMS = 12  # номинаций на картинке (в каталоге их не больше двенадцати)
+MAX_NOMS = 16  # 13 обычных номинаций и три антирекорда в awards.compute_standings
 GAP = cards.GAP
 CARD_W = (WIDTH - 2 * PAD - GAP) // 2
 CARD_HEAD, ROW_H, CARD_PAD = 64, 58, 14
@@ -66,7 +66,7 @@ def _podium(img, draw, y: int, table: list, places: list[int], avatars: dict) ->
         name = clean(row.get("name")) or "Игрок"
         sprite = cards.avatar(avatars.get(row.get("avatar")), name, size, ring=ring, ring_w=4)
         cards.paste(img, sprite, cx - sprite.width / 2, top)
-        cards.place_badge(img, draw, cx + sprite.width / 2 - 8, top + sprite.height - 10, place, 32)
+        cards.place_badge(img, draw, cx + sprite.width / 2 + 22, top + sprite.height - 16, place, 32)
         draw_text(draw, (cx, y + 170), name, 28, FG, bold=True, anchor="mm", max_w=inner / 3 - 40)
         draw_text(draw, (cx, y + 208), _plural_points(row["points"]), 30 if first else 26, ring, bold=True,
                   anchor="mm", max_w=inner / 3 - 40)
@@ -105,16 +105,19 @@ def _card(img, draw, x0: int, y0: int, nom: dict, height: int, avatars: dict) ->
                 outline=cards.mix(PANEL_HI, LOSS, 0.5) if anti else None)
     cards.stripe(img, x0 + 12, y0 + 16, y0 + CARD_HEAD - 12, color, width=5)
     draw_text(draw, (x0 + 30, y0 + CARD_HEAD / 2), clean(nom.get("title")), 26, FG, bold=True, anchor="lm", max_w=CARD_W - 54)
+    if not nom.get("entries"):
+        draw_text(draw, (x0 + 30, y0 + CARD_HEAD + ROW_H / 2), "Недостаточно игр", 21, MUTED, anchor="lm")
     for i, entry in enumerate(nom.get("entries") or []):
         cy = y0 + CARD_HEAD + i * ROW_H + ROW_H / 2
         name = clean(entry.get("name")) or "Игрок"
-        cards.place_badge(img, draw, x0 + 42, cy, entry.get("place") or i + 1, 30)
+        place = entry.get("place") or i + 1
+        cards.place_badge(img, draw, x0 + 42, cy, place, 30)
         cards.paste(img, cards.avatar(avatars.get(entry.get("avatar")), name, 40), x0 + 70, cy - 20)
-        draw_text(draw, (x0 + 122, cy), name, 24, FG, bold=entry.get("place") == 1, anchor="lm", max_w=190)
-        first = entry.get("place") == 1  # значение победителя номинации — ярко и жирно, остальные приглушены
+        draw_text(draw, (x0 + 122, cy), name, 24, FG, bold=place == 1, anchor="lm", max_w=190, shrink=19)
+        first = place == 1  # значение победителя номинации — ярко и жирно, остальные приглушены
         value_color = (LOSS if first else cards.mix(LOSS, PANEL_HI, 0.3)) if anti else (FG if first else MUTED)
         draw_text(draw, (x0 + CARD_W - 24, cy), _minus(clean(entry.get("text"))), 21, value_color, bold=first,
-                  anchor="rm", max_w=CARD_W - 122 - 190 - 24 - 12)
+                  anchor="rm", max_w=CARD_W - 122 - 190 - 24 - 12, shrink=18)
 
 
 def _grid(img, draw, y: int, noms: list, avatars: dict) -> int:

@@ -22,6 +22,12 @@ class ImageBoard:
 
 
 @dataclass
+class HistoryBoard(ImageBoard):
+    """Снимок порядка матчей должен совпадать с номерами на уже отправленном изображении."""
+    snapshot: Optional[str] = None
+
+
+@dataclass
 class MatchBoard(ImageBoard):
     """Матч для ответа: текстовая карточка всегда, картинка и подпись — если собрались."""
     match_id: Optional[int] = None

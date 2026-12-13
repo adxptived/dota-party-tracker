@@ -71,9 +71,10 @@ def refreshed_markup(storage: Storage, chat_id: int, match_id: int, markup):
     for row in getattr(markup, "inline_keyboard", None) or []:
         for button in row:
             kind, args = parse_callback(getattr(button, "callback_data", None) or "")
-            if kind != "dd" or len(args) != 2:
+            if kind != "dd" or len(args) != 2 or args[0] != str(match_id):
                 continue
-            player = storage.get_player(chat_id, args[1])
+            account = cmd.callback_number(args[1], maximum=0xFFFFFFFF)
+            player = storage.get_player_by_account_id(chat_id, account) if account else None
             match = storage.get_match(player.id, match_id) if player else None
             if player is not None and match is not None:
                 marks.append((player.account_id, player.display_name, bool(match["double_down"])))
@@ -85,12 +86,12 @@ async def on_double_button(query: CallbackQuery, storage: Storage) -> None:
     """«×2 Имя» под оповещением о матче: переключает дабл-даун и перерисовывает кнопки."""
     message = query.message
     _, args = parse_callback(query.data)
-    try:
-        match_id, account = int(args[0]), args[1]
-    except (IndexError, ValueError):
+    match_id = cmd.callback_number(args[0]) if len(args) == 2 else None
+    account = cmd.callback_number(args[1], maximum=0xFFFFFFFF) if len(args) == 2 else None
+    if not match_id or not account:
         await query.answer()
         return
-    player = storage.get_player(message.chat.id, account) if message is not None else None
+    player = storage.get_player_by_account_id(message.chat.id, account) if message is not None else None
     if player is None:
         await query.answer("Игрок уже удалён из чата.", show_alert=False)
         return
@@ -110,6 +111,9 @@ async def on_double_button(query: CallbackQuery, storage: Storage) -> None:
 async def cmd_double(message: Message, command: CommandObject, storage: Storage) -> None:
     """`/double [имя] [id матча]` — отметить (или снять) дабл-даун; без имени — свой матч, без id — последний."""
     match_id, name = cmd.parse_match_args(command.args or "")
+    if match_id is not None and not 0 < match_id < (1 << 63):
+        await message.answer(NO_MATCH, reply_markup=nav_menu())
+        return
     if name is None:
         user = getattr(message, "from_user", None)
         mine = next((p for p in storage.list_players(message.chat.id) if user and p.tg_user_id == user.id), None)

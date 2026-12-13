@@ -33,6 +33,38 @@ def item_slug(item_id):
     return ITEM_SLUGS.get(item_id) if item_id else None
 
 
+def remember_slots(build: dict, source, prefix="") -> None:
+    """Старый компактный формат совместим с БД, а пробелы в инвентаре храним отдельно."""
+    occupied = [i for i, item in enumerate(source) if item]
+    if occupied != list(range(len(occupied))):
+        build[prefix + "item_slots"] = occupied
+
+
+def with_slots(build: dict) -> dict:
+    """Вернуть инвентарь и время в физические позиции, не изменяя кэш, пустые слоты — None."""
+    if not isinstance(build, dict):
+        return {}
+    out = dict(build)
+    for prefix in ("", "bear_"):
+        for key in (prefix + "items", prefix + "item_times"):
+            if out.get(key) is not None and not isinstance(out[key], (tuple, list)):
+                out[key] = []
+        slots = build.get(prefix + "item_slots")
+        ids = out.get(prefix + "items") or []
+        if not (ids and isinstance(slots, (list, tuple)) and len(slots) == len(ids)
+                and all(type(i) is int and 0 <= i < 6 for i in slots)
+                and len(set(slots)) == len(slots)):
+            continue
+        times = out.get(prefix + "item_times") or []
+        icons, dates = [None] * 6, [None] * 6
+        for index, slot in enumerate(slots):
+            icons[slot] = ids[index]
+            dates[slot] = times[index] if index < len(times) else None
+        out[prefix + "items"] = icons
+        out[prefix + "item_times"] = dates
+    return out
+
+
 def save_items(path: str) -> None:
     """Сохранить справочник на диск (атомарно), чтобы после перезапуска билды рисовались без сети."""
     if not ITEM_SLUGS:

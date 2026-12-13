@@ -18,7 +18,7 @@ from mmrbot.cards import (
     ACCENT, BG, FG, GOLD, ICON_H, ICON_W, LOSS, MUTED, PAD, PANEL, WIDTH, WIN, clean, draw_text, signed,
 )
 from mmrbot.formatting import (
-    _k, _mvp_name, _thousands, fmt_local, gold_lead, is_support, lane_text, match_score, plural_games,
+    _k, _thousands, fmt_local, gold_lead, is_support, lane_text, match_score, plural_games,
 )
 from mmrbot.heroes import hero_name
 from mmrbot.ranks import rank_label
@@ -48,49 +48,66 @@ BANNER_H = 112
 TIME_COLOR = cards.TIME_COLOR
 
 
+def streak_word(kind, count) -> str:
+    """Словоформа для подписи к числу в отдельной колонке серии."""
+    if kind not in ("W", "L") or not _positive_int(count) or count < 2:
+        return ""
+    one, few, many = ("победа", "победы", "побед") if kind == "W" else ("поражение", "поражения", "поражений")
+    if 11 <= count % 100 <= 14:
+        return many
+    return one if count % 10 == 1 else few if 2 <= count % 10 <= 4 else many
+
+
 def _outcome(rows: list) -> tuple[str, str]:
-    wins = sum(1 for r in rows if r.get("won"))
-    if wins == len(rows):
+    if not rows or any(r.get("won") is None for r in rows):
+        return "МАТЧ", ACCENT
+    if all(r.get("won") for r in rows):
         return "ПОБЕДА", WIN
-    if wins == 0:
+    if not any(r.get("won") for r in rows):
         return "ПОРАЖЕНИЕ", LOSS
     return "РАЗНЫЕ СТОРОНЫ", ACCENT
 
 
-def _delta(row: dict) -> int:
-    """±MMR за матч: готовое значение строки (учитывает дабл-даун), у старых событий — шаг по исходу."""
-    if row.get("delta") is not None:
+def _delta(row: dict) -> Optional[int]:
+    """Готовая дельта уже включает дабл-даун; для старых событий берём шаг."""
+    if _number(row.get("delta")):
         return row["delta"]
-    step = row.get("step") or 0
-    return step if row.get("won") else -step
+    if row.get("won") is None or not _number(row.get("step")):
+        return None
+    step = row["step"] * (2 if row.get("double") or row.get("double_down") else 1)
+    return step if row["won"] else -step
 
 
 def clock(seconds) -> str:
     """Время игры м:сс (покупка до старта — 0:00); не число — пустая строка."""
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+    if not _number(seconds):
         return ""
     seconds = max(int(seconds), 0)
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
-def _has_build(row: dict) -> bool:
-    return bool(row.get("items") or row.get("neutral_item") or row.get("shard") or row.get("scepter") or _talents(row)
-                or _has_bear(row))
+def _positive_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _slots(row: dict, prefix: str = "") -> list:
+    """Удерживаем тайминг в исходном слоте: мусор/ноль не сдвигает следующие покупки."""
+    items, times = row.get(prefix + "items"), row.get(prefix + "item_times")
+    if not isinstance(items, (list, tuple)):
+        return []
+    if not isinstance(times, (list, tuple)):
+        times = []
+    return [(item, clock(times[i]) if i < len(times) else "") if _positive_int(item) else (None, "")
+            for i, item in enumerate(items[:SLOTS])]
 
 
 def _has_bear(row: dict) -> bool:
-    """Лон Друид: у медведя свой инвентарь — вторая линия билда."""
-    return bool(_ids(row.get("bear_items")) or _ids([row.get("bear_neutral")]))
+    return _positive_int(row.get("bear_neutral")) or any(item for item, _ in _slots(row, "bear_"))
 
 
-def _ids(values) -> list:
-    return [i for i in values or [] if isinstance(i, int) and not isinstance(i, bool) and i]
-
-
-def _times(row: dict, prefix: str = "") -> list:
-    """Подписи времени покупки по слотам билда ('' — неизвестно); prefix="bear_" — у медведя."""
-    items = row.get(f"{prefix}items") or []
-    return [clock(t) for t in (row.get(f"{prefix}item_times") or [])[: len(items)]]
+def _has_build(row: dict) -> bool:
+    return bool(_positive_int(row.get("neutral_item")) or any(item for item, _ in _slots(row))
+                or row.get("shard") or row.get("scepter") or _talents(row) or _has_bear(row))
 
 
 def _line_h(timed: bool) -> int:
@@ -98,7 +115,7 @@ def _line_h(timed: bool) -> int:
 
 
 def _hero_line_h(row: dict) -> int:
-    return _line_h(any(_times(row)) or _upgrade_times(row))
+    return _line_h(any(when for _, when in _slots(row)) or _upgrade_times(row))
 
 
 def _build_h(row: dict) -> int:
@@ -106,7 +123,7 @@ def _build_h(row: dict) -> int:
         return 0
     h = BUILD_H - ITEM_H + _hero_line_h(row)
     if _has_bear(row):
-        h += BEAR_GAP + _line_h(any(_times(row, "bear_")))
+        h += BEAR_GAP + _line_h(any(when for _, when in _slots(row, "bear_")))
     return h
 
 
@@ -116,11 +133,16 @@ def _upgrade_times(row: dict) -> bool:
 
 def _talents(row: dict) -> list:
     """Дерево талантов игрока (talents.tree_rows); пусто — талантов не знаем."""
-    return tree_rows(row.get("talents"))
+    talents = row.get("talents")
+    return tree_rows(talents) if isinstance(talents, (list, tuple)) else []
+
+
+def _top_h(row: dict) -> int:
+    return max(TOP_H, ICON_H + cards.hero_badges_height(row.get("level"), row.get("plus_xp")) + 16)
 
 
 def _row_h(row: dict) -> int:
-    return TOP_H + _build_h(row) + CELLS_H
+    return _top_h(row) + _build_h(row) + CELLS_H
 
 
 @lru_cache(maxsize=512)
@@ -135,8 +157,24 @@ def _item_icon(data: Optional[bytes], w: int = ITEM_W, h: int = ITEM_H, radius: 
             icon = None
     if icon is None:
         icon = Image.new("RGBA", (w, h), cards.GRID)
-    icon.putalpha(cards._rr_mask(w, h, cards.corner(min(w, h)) if radius is None else radius))
+    cards._round_alpha(icon, cards.corner(min(w, h)) if radius is None else radius)
     return icon
+
+
+def _mvp(rows: list) -> Optional[int]:
+    """Не выдаём MVP по отсутствующим данным. Индекс различает одинаковые ники."""
+    if len(rows) < 2:
+        return None
+    if all(_number(r.get("imp")) for r in rows):
+        return max(range(len(rows)), key=lambda i: rows[i]["imp"])
+    if not all(_number(r.get(k)) for r in rows for k in ("kills", "deaths", "assists")):
+        return None
+    # Та же формула, что в текстовом оповещении; адресуем строку, а не ник.
+    def kda(index: int) -> float:
+        row = rows[index]
+        return (row["kills"] + row["assists"]) / max(1, row["deaths"])
+
+    return max(range(len(rows)), key=kda)
 
 
 def render_alert_image(
@@ -151,19 +189,19 @@ def render_alert_image(
     отсутствующие рисуются заглушками.
     """
     icons, avatars, item_icons = icons or {}, avatars or {}, item_icons or {}
-    rows = event.get("rows") or []
-    label, color = _outcome(rows) if rows else ("МАТЧ", ACCENT)
-    summary = _summary_cells(event, tz)
+    rows = [r for r in event.get("rows") or [] if isinstance(r, dict)]
+    label, color = _outcome(rows)
+    summary = _summary_cells(dict(event, rows=rows), tz)
     height = (PAD + BANNER_H + 14 + sum(_row_h(r) + ROW_GAP for r in rows) + (SUMMARY_H + ROW_GAP if summary else 0)
               + FOOT_H + PAD)
     canvas = cards.Canvas(height, accent=color)
     img, draw = canvas.img, canvas.draw
     y = _draw_banner(img, draw, PAD, event, label, color) + 14
 
-    mvp = _mvp_name(rows)
-    mixed = len({bool(r.get("won")) for r in rows}) > 1  # «разные стороны»: подписываем сторону каждого
-    for row in rows:
-        _draw_row(img, draw, y, row, icons, avatars, mvp, item_icons, mixed)
+    mvp = _mvp(rows)
+    mixed = label == "РАЗНЫЕ СТОРОНЫ"
+    for i, row in enumerate(rows):
+        _draw_row(img, draw, y, row, icons, avatars, i == mvp, item_icons, mixed)
         y += _row_h(row) + ROW_GAP
 
     if summary:
@@ -184,7 +222,7 @@ def _draw_banner(img, draw, y: int, event: dict, label: str, color: str) -> int:
                          outline=cards.mix(PANEL, color, 0.42))
     cards.edge_stripe(img, PAD, y, y + BANNER_H, color)
     right = WIDTH - PAD - 28
-    rank = event.get("average_rank")
+    rank = event.get("average_rank") if _positive_int(event.get("average_rank")) else None
     side_w = 300 if rank else 0
     room = WIDTH - 2 * PAD - 60 - side_w
     draw_text(draw, (PAD + 32, y + 48), label, 56, cards.mix(color, "#ffffff", 0.12), bold=True, anchor="lm",
@@ -203,18 +241,25 @@ def _draw_banner(img, draw, y: int, event: dict, label: str, color: str) -> int:
 def _summary_cells(event: dict, tz: str) -> list:
     """Итог матча ячейками (подпись, значение[, цвет]): счёт, перевес по золоту, длительность, начало."""
     cells = []
-    score = match_score(event)
-    if score:
+    data = event.get("score")
+    if isinstance(data, dict) and _number(data.get("radiant")) and _number(data.get("dire")):
+        gold = data.get("gold")
+        if not isinstance(gold, (tuple, list)) or len(gold) != 2 or not all(map(_number, gold)):
+            data = dict(data, gold=None)
+        score = match_score(dict(event, score=data))
         label = "Radiant : Dire" if score["mixed"] else "Счёт"
         cells.append((label, f"{score['left']} : {score['right']}"))
-        if event.get("duration"):
-            cells.append(("Длительность", clock(event["duration"])))
-        if score["lead"] is not None and not score["mixed"]:
-            cells.append(("Перевес", gold_lead(score["lead"]), cards.delta_color(score["lead"])))
-    elif event.get("duration"):
+    else:
+        score = None
+    if _number(event.get("duration")) and event["duration"] > 0:
         cells.append(("Длительность", clock(event["duration"])))
-    if event.get("start_time"):
-        cells.append(("Начало", fmt_local(event["start_time"], tz, "%d.%m %H:%M")))
+    if score and score["lead"] is not None and not score["mixed"]:
+        cells.append(("Золото", gold_lead(score["lead"]), cards.delta_color(score["lead"])))
+    if _number(event.get("start_time")) and event["start_time"] > 0:
+        try:
+            cells.append(("Начало", fmt_local(event["start_time"], tz, "%d.%m %H:%M")))
+        except (OverflowError, ValueError, OSError):
+            pass  # битая дата не должна скрывать счёт
     return cells
 
 
@@ -224,37 +269,42 @@ def _draw_summary(img, draw, y: int, cells: list, event: dict) -> None:
     match_id = f"матч {event.get('match_id')}" if event.get("match_id") else ""
     id_w = cards.text_width(match_id, 18) + 24 if match_id else 0
     cell_w = min(230, (RIGHT - CELLS_X - id_w) / max(len(cells), 1))
-    cards.stat_cells(draw, CELLS_X, mid, cells, cell_w, value_size=26)
+    # Время UTC длиннее местного; уменьшаем кегль только если суффикс не помещается.
+    value_size = min(cards.fit_size(c[1], 26, True, cell_w - 10, 20, False) for c in cells)
+    cards.stat_cells(draw, CELLS_X, mid, cells, cell_w, value_size=value_size)
     if match_id:
         draw_text(draw, (RIGHT, mid), match_id, 18, cards.mix(MUTED, "#ffffff", 0.1), anchor="rm")
 
 
 def _draw_row(
-    img, draw, y: int, row: dict, icons: dict, avatars: dict, mvp: Optional[str], item_icons: Optional[dict] = None,
+    img, draw, y: int, row: dict, icons: dict, avatars: dict, mvp: bool, item_icons: Optional[dict] = None,
     mixed: bool = False,
 ) -> None:
-    won = bool(row.get("won"))
-    accent = WIN if won else LOSS
+    won = row.get("won")
+    accent = (WIN if won else LOSS) if won is not None else ACCENT
+    top_h = _top_h(row)
     fill = cards.mix(PANEL, accent, 0.05)
     row_h = _row_h(row)
     cards.gradient_panel(img, (PAD, y, WIDTH - PAD, y + row_h), cards.mix(PANEL, accent, 0.16), fill, radius=cards.R_CARD,
                          outline=cards.mix(fill, "#ffffff", 0.07))
-    cards.stripe(img, PAD, y + 16, y + TOP_H - 12, accent)
-    mid = y + TOP_H / 2
+    cards.stripe(img, PAD, y + 16, y + top_h - 12, accent)
+    mid = y + top_h / 2
 
     name = clean(row.get("name")) or "Игрок"
     cards.paste(img, cards.avatar(avatars.get(row.get("avatar")), name, AVATAR), PAD + 22, mid - AVATAR / 2)
     icon_x = PAD + 22 + AVATAR + 14
-    cards.paste(img, cards.hero_icon(icons.get(row.get("hero_id")), row.get("hero_id")), icon_x, mid - ICON_H / 2)
-    cards.hero_badges(img, draw, icon_x, mid - ICON_H / 2, ICON_W, ICON_H, row.get("level"), row.get("plus_xp"))
+    extra = cards.hero_badges_height(row.get("level"), row.get("plus_xp"))
+    icon_y = mid - (ICON_H + extra) / 2
+    cards.paste(img, cards.hero_icon(icons.get(row.get("hero_id")), row.get("hero_id")), icon_x, icon_y)
+    cards.portrait_levels(img, draw, icon_x, icon_y, ICON_W, ICON_H, row.get("level"), row.get("plus_xp"))
 
     mmr_left = _draw_mmr(img, draw, mid, row, fill)
     name_room = mmr_left - 28 - NAME_X  # ник и строка героя не заходят на ±MMR справа
 
     tags = []
-    if name == mvp:
+    if mvp:
         tags.append(("MVP", GOLD))
-    if (row.get("leaver_status") or 0) >= 2:
+    if _number(row.get("leaver_status")) and row["leaver_status"] >= 2:
         tags.append(("вышел", LOSS))
     tags_w = sum(cards.text_width(t, 18, True) + 20 + 8 for t, _ in tags)
     name_max = max(name_room - tags_w, 120)
@@ -265,14 +315,14 @@ def _draw_row(
         tag_x += cards.pill(img, draw, tag_x, mid - 15, text, BG, tag_color, size=18, pad=10) + 8
     draw_text(draw, (NAME_X, mid + 17), _hero_line(row, mixed), 20, MUTED, anchor="lm", max_w=name_room, shrink=17)
 
-    sep = y + TOP_H - 2
+    sep = y + top_h - 2
     img.paste(cards.mix(fill, "#ffffff", 0.07), (CELLS_X, sep, RIGHT, sep + 1))
     if _has_build(row):
-        _draw_build_block(img, draw, y + TOP_H + 8, row, item_icons or {}, fill)
+        _draw_build_block(img, draw, y + top_h + 8, row, item_icons or {}, fill)
     if _talents(row):  # дерево талантов — справа в линии билда, по центру её высоты
-        mid = y + TOP_H + _build_h(row) / 2 + 2
+        mid = y + top_h + _build_h(row) / 2 + 2
         cards.talent_tree(img, (RIGHT - TREE_W, mid - TREE_H / 2, RIGHT, mid + TREE_H / 2), _talents(row), fill)
-    _draw_cells(draw, y + TOP_H + _build_h(row) + CELLS_H / 2 - 2, row)
+    _draw_cells(draw, y + top_h + _build_h(row) + CELLS_H / 2 - 2, row)
 
 
 def _hero_line(row: dict, mixed: bool = False) -> str:
@@ -289,17 +339,21 @@ def _draw_mmr(img, draw, mid: float, row: dict, fill: str) -> float:
     """Справа в верхней части строки: «±MMR → ≈MMR», под ним ранг игрока и серия. Возвращает левый край блока."""
     delta = _delta(row)
     mmr = row.get("current_mmr")
-    streak = row.get("streak_len") or 0
-    rank = row.get("rank_tier")
-    second = rank or streak >= 3
+    streak = row.get("streak_len")
+    word = streak_word(row.get("streak_type"), streak)
+    rank = row.get("rank_tier") if _positive_int(row.get("rank_tier")) else None
+    second = rank or (word and streak >= 3)
     top = mid - 14 if second else mid
     x = RIGHT
-    if mmr is not None:
+    if _number(mmr):
         x -= cards.value_text(draw, (x, top), f"≈{mmr}", 34, FG) + 12
-        draw_text(draw, (x, top), "→", 22, cards.mix(MUTED, PANEL, 0.3), anchor="rm")
-        x -= cards.text_width("→", 22) + 12
-    draw_text(draw, (x, top), signed(delta), 34, cards.delta_color(delta), bold=True, anchor="rm")
-    left = x - cards.text_width(signed(delta), 34, True)
+        if delta is not None:
+            draw_text(draw, (x, top), "→", 22, cards.mix(MUTED, PANEL, 0.3), anchor="rm")
+            x -= cards.text_width("→", 22) + 12
+    if delta is not None:
+        draw_text(draw, (x, top), signed(delta), 34, cards.delta_color(delta), bold=True, anchor="rm")
+        x -= cards.text_width(signed(delta), 34, True)
+    left = x
     if not second:
         return left
     low, x = mid + 22, RIGHT
@@ -309,15 +363,15 @@ def _draw_mmr(img, draw, mid: float, row: dict, fill: str) -> float:
         text = rank_label(rank)
         draw_text(draw, (x - badge - 8, low), text, 18, cards.mix(FG, MUTED, 0.25), anchor="rm")
         x -= badge + 8 + cards.text_width(text, 18) + 14
-    if streak >= 3:
+    if word and streak >= 3:
         is_win = row.get("streak_type") == "W"
-        text = f"▲ {streak} подряд" if is_win else f"▼ {streak} подряд"
+        text = f"{streak} {word} подряд"
         x -= cards.chip(img, draw, x, low, text, WIN if is_win else LOSS, size=16, pad=10, align="right", base=fill)
     return min(left, x)
 
 
 def _number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return cards.finite(value) is not None
 
 
 def _strip_cells(row: dict) -> list:
@@ -386,7 +440,7 @@ def _neutral_cached(data: Optional[bytes], d: int):
             icon = None
     if icon is None:
         icon = Image.new("RGBA", (d, d), cards.GRID)
-    icon.putalpha(cards._rr_mask(d, d, d // 2))
+    cards._round_alpha(icon, d // 2)
     return icon
 
 
@@ -397,12 +451,12 @@ def _draw_build_block(img, draw, top: float, row: dict, item_icons: dict, fill: 
     mid = top + ITEM_H / 2
     if bear:
         draw_text(draw, (CELLS_X, mid), "ГЕРОЙ", 15, cards.mix(MUTED, PANEL, 0.15), bold=True, anchor="lm")
-    _draw_items(img, draw, x, mid, row.get("items"), _times(row), row.get("neutral_item"), item_icons, fill)
+    _draw_items(img, draw, x, mid, _slots(row), row.get("neutral_item"), item_icons, fill)
     _draw_upgrades(img, draw, x + _items_w(), mid, row)
     if bear:
         bear_mid = top + _hero_line_h(row) + BEAR_GAP + ITEM_H / 2
         draw_text(draw, (CELLS_X, bear_mid), "МЕДВЕДЬ", 15, cards.mix(MUTED, PANEL, 0.15), bold=True, anchor="lm")
-        _draw_items(img, draw, x, bear_mid, row.get("bear_items"), _times(row, "bear_"), row.get("bear_neutral"),
+        _draw_items(img, draw, x, bear_mid, _slots(row, "bear_"), row.get("bear_neutral"),
                     item_icons, fill)
 
 
@@ -410,21 +464,21 @@ def _items_w() -> int:
     return SLOTS * (ITEM_W + ITEM_GAP) + 8 + NEUTRAL_D + 18
 
 
-def _draw_items(img, draw, x: float, mid: float, items, times: list, neutral, item_icons: dict, fill: str) -> None:
+def _draw_items(img, draw, x: float, mid: float, slots: list, neutral, item_icons: dict, fill: str) -> None:
     """Шесть слотов (пустые — приглушённой ячейкой) и нейтралка кружком; под иконками — время покупки."""
-    items = _ids(items)
     empty = cards.mix(fill, "#ffffff", 0.045)
-    for i in range(max(SLOTS, len(items))):
-        if i < len(items):
-            cards.paste(img, _item_icon(item_icons.get(items[i])), x, mid - ITEM_H / 2)
-            if i < len(times) and times[i]:
-                draw_text(draw, (x + ITEM_W / 2, mid + ITEM_H / 2 + 12), times[i], 16, TIME_COLOR, anchor="mm",
+    for i in range(SLOTS):
+        item, when = slots[i] if i < len(slots) else (None, "")
+        if item:
+            cards.paste(img, _item_icon(item_icons.get(item)), x, mid - ITEM_H / 2)
+            if when:
+                draw_text(draw, (x + ITEM_W / 2, mid + ITEM_H / 2 + 12), when, 16, TIME_COLOR, anchor="mm",
                           track=False)
         else:
             cards.panel(img, (x, mid - ITEM_H / 2, x + ITEM_W, mid + ITEM_H / 2), empty, radius=cards.corner(ITEM_H))
         x += ITEM_W + ITEM_GAP
     x += 8
-    if _ids([neutral]):
+    if _positive_int(neutral):
         cards.paste(img, _neutral_icon(item_icons.get(neutral)), x, mid - NEUTRAL_D / 2)
     else:
         cards.panel(img, (x, mid - NEUTRAL_D / 2, x + NEUTRAL_D, mid + NEUTRAL_D / 2), empty, radius=NEUTRAL_D // 2)
@@ -460,17 +514,21 @@ def _draw_shared(img, draw, y: int, shared: dict) -> None:
 
 
 def alert_caption(event: dict) -> str:
-    """Подпись к картинке (она же текст пуша): исход и длительность, затем ±MMR игроков — остальное на картинке."""
-    rows = event.get("rows") or []
-    wins = sum(1 for r in rows if r.get("won"))
-    result = "Победа" if rows and wins == len(rows) else "Поражение" if rows and wins == 0 else "Разные стороны"
-    icon = "🏆" if rows and wins == len(rows) else "💀" if rows and wins == 0 else "⚔️"
-    duration = f" · {event['duration'] // 60} мин" if event.get("duration") else ""
-    head = f"{icon} <b>{result}</b>{duration}"
-    parts = [f"{html.escape(clean(r.get('name')) or 'Игрок')} {signed(_delta(r))}" for r in rows]
+    """Короткий пуш с теми же исходом и дельтами, что на изображении."""
+    rows = [row for row in event.get("rows") or [] if isinstance(row, dict)]
+    label, color = _outcome(rows)
+    icon = "🏆" if color == WIN else "💀" if color == LOSS else "⚔️"
+    seconds = event.get("duration")
+    duration = f" · {int(seconds) // 60} мин" if _number(seconds) and seconds > 0 else ""
+    head = f"{icon} <b>{label.capitalize()}</b>{duration}"
+    parts = []
+    for row in rows:
+        name = html.escape(clean(row.get("name")) or "Игрок")
+        delta = _delta(row)
+        parts.append(f"{name} {signed(delta)}" if delta is not None else name)
     room = CAPTION_LIMIT - len(head) - 2
     line = " · ".join(parts)
-    while parts and len(line) > room:  # много игроков с длинными никами — лишних не показываем
+    while parts and len(line) > room:  # не обрываем HTML-последовательность посередине
         parts.pop()
         line = " · ".join(parts) + " …"
     return head + ("\n" + line if parts else "")

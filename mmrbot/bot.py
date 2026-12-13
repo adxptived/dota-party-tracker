@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import logging
 import time
 
@@ -11,17 +12,22 @@ from collections import OrderedDict
 from typing import Optional
 
 from aiogram import BaseMiddleware, Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, ForceReply, InlineKeyboardButton, InputMediaPhoto, Message
+from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, InaccessibleMessage, InlineKeyboardButton, InputMediaPhoto, Message
 
 from mmrbot import commands as cmd
-from mmrbot import perf, seasons
+from mmrbot import doubles, mmr_pad, perf, seasons
+from mmrbot.delivery import send_interactive
 from mmrbot.boards import ImageBoard
 from mmrbot.access import DENIED, is_chat_admin, may_manage
-from mmrbot.formatting import render_match_card, render_mmr_set, render_player_list, render_settings, render_steam_profile, tz_label
+from mmrbot.formatting import fmt_local, render_match_card, render_mmr_set, render_player_list, render_settings, render_steam_profile, tz_label
 from mmrbot.health import log_network_error
 from mmrbot.heroes import find_hero, hero_name
 from mmrbot.ids import resolve_account_id
+from mmrbot.keyboards import (
+    empty_party_menu, help_menu, inline_menu, missing_player_menu, mmr_retry_menu, timezone_menu, without_match_view,
+)
 from mmrbot.keyboards import CATEGORIES, STEPS, category_menu, category_title, TIMEZONES, confirm_remove, graph_buttons, list_actions, lookup_buttons, match_card_buttons, match_list_buttons, match_photo_buttons, MATCHES_PAGE, player_actions, with_text_button, without_text_button, stats_tabs, main_menu, nav_menu, records_buttons, contest_buttons, settings_menu, profile_menu, admin_menu, parse_callback, period_buttons, players_picker
 from mmrbot.opendota import OpenDota
 from mmrbot.progress import DeferredStatus
@@ -42,6 +48,7 @@ from mmrbot.service import (
     lookup_board,
     match_board,
     match_list_board,
+    history_snapshot,
     player_page,
     matchups_board,
     player_lookup_board,
@@ -120,22 +127,66 @@ class AutoLinkMiddleware(BaseMiddleware):
         try:
             storage = data.get("storage")
             user = getattr(event, "from_user", None)
-            if storage is not None and user is not None and event.chat.type != "private"                     and storage.get_or_create_chat(event.chat.id).tag_mmr:
+            if (storage is not None and user is not None and event.chat.type != "private"
+                    and storage.get_or_create_chat(event.chat.id).tag_mmr):
                 auto_link_user(storage, event.chat.id, user)
         except Exception:
             logging.getLogger(__name__).warning("Автопривязка не удалась", exc_info=True)
         return await handler(event, data)
 
 
+class ReportClickGuard(BaseMiddleware):
+    """Два нажатия по карточке не должны одновременно менять её или дважды запрашивать матч."""
+
+    def __init__(self):
+        self.active: set[tuple] = set()
+
+    async def __call__(self, handler, event, data):
+        message = event.message
+        action = event.data or ""
+        if not message or not action.startswith(("tx:", "mt:", "mx:", "ms:", "ml:", "mv:", "hp:", "rp:", "mu:", "r:",
+                                               "c:", "g:", "pp:", "m:")):
+            return await handler(event, data)
+        key = (message.chat.id, message.message_id)
+        markup = getattr(message, "reply_markup", None)
+        if markup and action.startswith(("tx:", "mt:", "mv:", "ml:", "pp:rmyes:")) and not any(
+            button.callback_data == action for row in markup.inline_keyboard for button in row
+        ):
+            try:
+                await event.answer("Экран уже обновлён. Нажмите на текущую кнопку.")
+            except TelegramBadRequest:
+                pass
+            return None
+        selected = action.startswith(("mv:", "hp:", "rp:", "mu:", "r:", "c:", "g:")) and markup and any(
+            button.callback_data == action and button.text.startswith("• ")
+            for row in markup.inline_keyboard for button in row
+        )
+        if key in self.active or selected:
+            try:
+                await event.answer("Уже отправляю." if key in self.active else "Уже показано.")
+            except TelegramBadRequest:
+                pass  # устаревшее нажатие
+            return None
+        self.active.add(key)
+        try:
+            return await handler(event, data)
+        finally:
+            self.active.discard(key)
+
+
 router.message.middleware(AutoLinkMiddleware())
+router.callback_query.middleware(ReportClickGuard())
 
 # Меню команд (всплывает по «/», особенно полезно в группах).
 BOT_COMMANDS = [
+    BotCommand(command="menu", description="Меню"),
+    BotCommand(command="inline", description="Поделиться профилем"),
+    BotCommand(command="double", description="×2 Дабл-даун"),
+    BotCommand(command="matches", description="Матчи игрока"),
     BotCommand(command="stats", description="🏆 Рейтинг и награды"),
     BotCommand(command="today", description="📅 Сегодня"),
     BotCommand(command="compare", description="⚡ Кто сильнее"),
     BotCommand(command="together", description="🤝 Игры вместе"),
-    BotCommand(command="menu", description="📋 Меню"),
     BotCommand(command="heroes", description="🦸 Герои и позиции"),
     BotCommand(command="roles", description="🧭 Позиции игрока"),
     BotCommand(command="last", description="🏁 Последний матч"),
@@ -171,26 +222,12 @@ async def set_bot_commands(bot: Bot) -> None:
     await bot.set_my_commands(BOT_COMMANDS)
 
 HELP_TEXT = (
-    '📖 Трекер ранкед-игр Dota 2 для пати\n\n'
-    'Начать: /add ссылка_или_ID [имя] [MMR]\n'
-    'Пример: /add dotabuff.com/players/123456 Вася 5400\n\n'
-    'Смотреть:\n'
-    '/stats — рейтинг и награды (сегодня, неделя, месяц)\n'
-    '/player имя — карточка игрока\n'
-    '/heroes [имя или герой] — герои\n'
-    '/matchups [имя] — против каких героев тяжело и с кем лучше\n'
-    '/last [игрок] — последний матч\n'
-    '/match [id] — разбор матча\n'
-    '/find ID или ссылка — найти любой матч или игрока (не только из пати)\n'
-    '/together — игры вместе\n'
-    '/compare — кто сильнее\n'
-    '/records · /graph · /achievements (соревнование чата)\n'
-    '/season — сезон соревнования, /hall — зал славы\n'
-    '/go [текст] — позвать пати играть (кнопки «иду / через 15 мин / пас»)\n\n'
-    'Управлять: /list · /remove · /setmmr · /settings\n'
-    '/menu — всё кнопками, там же «Термины»\n\n'
-    '≈MMR — оценка: старт ± шаг за игру, точный MMR Dota не отдаёт.\n'
-    'Нужна опция «Выставлять публичные данные матчей».'
+    "Dota 2 · только ранкед\n\n"
+    "/add ID [имя] [MMR] · /me имя\n"
+    "/last · /match · /matches · /player · /heroes · /stats\n"
+    "/setmmr имя число · /double · /settings\n"
+    "/inline — поделиться профилем\n\n"
+    "≈MMR — оценка. Для обновлений откройте историю матчей в Dota 2."
 )
 
 
@@ -208,7 +245,7 @@ class _InPlace:
     """Обёртка над сообщением с нажатой кнопкой: `answer` правит его на месте, а не шлёт новое.
 
     Так чат не засоряется — каждый клик меняет одно и то же сообщение. Не получилось отредактировать
-    (фото, ForceReply, старое сообщение) — убираем старое и шлём новое. Дополнительные куски длинного
+    (фото, старое сообщение) — сначала шлём новое и лишь потом убираем старое. Дополнительные куски длинного
     текста — через `answer_new`.
     """
 
@@ -225,15 +262,16 @@ class _InPlace:
         markup = kwargs.get("reply_markup")
         if markup is None:
             kwargs["reply_markup"] = nav_menu()  # без кнопок сообщение стало бы тупиком
-        if not isinstance(markup, ForceReply) and not getattr(self._m, "photo", None):
+        if not getattr(self._m, "photo", None):
             try:
                 await self._m.edit_text(text, **kwargs)
                 return self._m
             except Exception as exc:
                 if "not modified" in str(exc):
                     return self._m
+        sent = await self._m.answer(text, **kwargs)
         await _delete(self._m)
-        return await self._m.answer(text, **kwargs)
+        return sent
 
     async def answer_photo(self, *args, **kwargs):
         sent = await self._m.answer_photo(*args, **kwargs)
@@ -263,10 +301,12 @@ async def _send_chunks(message: Message, text: str, markup=None) -> None:
     send_more = getattr(message, "answer_new", message.answer)
     for i, chunk in enumerate(chunks):
         send = message.answer if i == 0 else send_more
-        await send(chunk, parse_mode="HTML", reply_markup=markup if i == len(chunks) - 1 else None)
+        keyboard = markup if i == len(chunks) - 1 else None
+        await send_interactive(lambda send=send, chunk=chunk, keyboard=keyboard:
+                                      send(chunk, parse_mode="HTML", reply_markup=keyboard))
 
 
-async def _reply_board(message: Message, coro, status=None, markup=None) -> None:
+async def _reply_board(message: Message, coro, status=None, markup=None) -> bool:
     """Общий помощник: собрать текст (с обработкой ошибок сети) и отправить чанками.
 
     status — временное сообщение «Формирование…» (удаляется); под отчётом кнопки «В меню»/«Закрыть».
@@ -277,12 +317,13 @@ async def _reply_board(message: Message, coro, status=None, markup=None) -> None
         logging.getLogger(__name__).exception("Ошибка сборки статистики для чата %s", message.chat.id)
         await _delete(status)
         await message.answer(FAILED, reply_markup=nav_menu())
-        return
+        return False
     await _delete(status)
-    if text is None:
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
-        return
+    if not text:
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
+        return False
     await _send_chunks(message, text, markup or nav_menu())
+    return True
 
 
 async def _show_text(message: Message, text: str, markup, edit: bool) -> None:
@@ -304,7 +345,7 @@ async def _show_text(message: Message, text: str, markup, edit: bool) -> None:
     await _send_chunks(message, text, markup)
 
 
-_file_ids: OrderedDict = OrderedDict()  # sha1 PNG → file_id уже отправленной картинки (B7)
+_file_ids: OrderedDict = OrderedDict()  # бот + хэш картинки → file_id уже отправленной картинки (B7)
 FILE_ID_LIMIT = 256
 
 
@@ -323,9 +364,14 @@ def _remember_file_id(digest: str, sent) -> None:
 
 async def _send_photo(message: Message, photo, caption, markup, edit: bool):
     """Показать картинку: edit — заменить на месте (не вышло — новая, прежняя убирается), иначе новое сообщение."""
+    # _send_photo сам удаляет старое сообщение при замене. Не даём обёртке удалить его второй раз.
+    if isinstance(message, _InPlace):
+        message = message._m
     if edit and getattr(message, "photo", None):
         try:
             return await message.edit_media(InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML"), reply_markup=markup)
+        except TelegramRetryAfter:
+            raise
         except Exception as exc:
             if "not modified" in str(exc):
                 return None
@@ -350,11 +396,17 @@ async def _reply_image(message: Message, board: ImageBoard, markup, status=None,
     if edit is None:
         edit = isinstance(message, _InPlace)  # кнопка на сообщении: правим его на месте
     if board.png is not None:
-        digest = hashlib.sha1(board.png).hexdigest()
+        owner = getattr(getattr(message, "bot", None), "id", None)
+        digest = f"{owner}:{hashlib.sha256(board.png).hexdigest()}"
         known = _file_ids.get(digest)
-        for photo in ([known] if known else []) + [BufferedInputFile(board.png, filename="card.png")]:
+        name = "card.jpg" if board.png.startswith(b"\xff\xd8\xff") else "card.png"
+        for photo in ([known] if known else []) + [BufferedInputFile(board.png, filename=name)]:
             try:
-                sent = await _send_photo(message, photo, board.caption, markup, bool(edit))
+                sent = await send_interactive(
+                    lambda photo=photo: _send_photo(message, photo, board.caption, markup, bool(edit)))
+            except TelegramRetryAfter:
+                await _delete(status)
+                raise  # не нарушать длительную паузу немедленной отправкой текста
             except Exception:
                 if photo is known:  # Telegram не принял старый file_id — грузим картинку заново
                     _file_ids.pop(digest, None)
@@ -390,13 +442,13 @@ async def cmd_profile(message: Message, storage: Storage) -> None:
     if message.chat.type != "private":
         await message.answer("👤 Личные настройки доступны только в личном чате с ботом.")
         return
-    settings = storage.get_or_create_user_settings(message.from_user.id)
-    await message.answer("👤 Ваши настройки уведомлений:", reply_markup=profile_menu(settings))
+    settings = storage.get_or_create_chat(message.chat.id)
+    await message.answer("Личные настройки", reply_markup=profile_menu(settings))
 
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message, storage: Storage, owner_user_ids=frozenset()) -> None:
-    if message.chat.type != "private" or message.from_user.id not in owner_user_ids:
+    if message.chat.type != "private" or _presser(message) not in owner_user_ids:
         await message.answer("⛔ Нет доступа.")
         return
     await message.answer("🛠 Админ-панель", reply_markup=admin_menu())
@@ -406,47 +458,72 @@ async def cmd_admin(message: Message, storage: Storage, owner_user_ids=frozenset
 async def cmd_chatmatches(message: Message, storage: Storage) -> None:
     rows = storage.get_chat_matches(message.chat.id, limit=10)
     if not rows:
-        await message.answer("📚 История матчей чата пока пуста.", reply_markup=nav_menu())
+        await message.answer("Матчей пока нет.", reply_markup=nav_menu())
         return
-    lines = ["📚 <b>История матчей чата</b>"]
+    tz = storage.get_or_create_chat(message.chat.id).tz
+    lines = ["<b>Матчи пати</b>"]
     for row in rows:
-        lines.append(f"• <code>{row['match_id']}</code> · {time.strftime('%d.%m %H:%M', time.localtime(row['start_time']))} · {row.get('players') or 'игрок'}")
-    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=nav_menu())
+        when = fmt_local(row["start_time"], tz, "%d.%m %H:%M") if row.get("start_time") else "—"
+        names = html.escape(str(row.get("players") or "игрок")[:100])
+        lines.append(f"<code>{row['match_id']}</code> · {when} · {names}")
+    await _send_chunks(message, "\n".join(lines), nav_menu())
+
+
+@router.message(Command("inline"))
+async def cmd_inline(message: Message) -> None:
+    private = getattr(message.chat, "type", None) == "private"
+    await message.answer("Выберите чат, затем введите ник, ID или ссылку на игрока.\n"
+                         "Нет вашей пати? Отправьте /me в группе.",
+                         reply_markup=inline_menu(private=private))
+
+
+@router.message(Command("matches"))
+async def cmd_matches(message: Message, command: CommandObject, storage: Storage) -> None:
+    name = (command.args or "").strip().lstrip("@")
+    if name:
+        await do_match_list(message, storage, name, 0)
+    elif await _has_players(message, storage):
+        await _ask_player(message, storage, "matches", PICK_PROMPTS["matches"], _presser(message))
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
-    await message.answer(HELP_TEXT, reply_markup=main_menu())
+    await message.answer(HELP_TEXT, reply_markup=help_menu())
 
 
 @router.message(Command("start"))
 @router.message(Command("menu"))
-async def cmd_menu(message: Message) -> None:
-    await message.answer("📋 Выберите раздел:", reply_markup=main_menu())
+async def cmd_menu(message: Message, command: Optional[CommandObject] = None) -> None:
+    if command and command.command == "start":
+        if command.args == "me":
+            await message.answer("В группе с ботом отправьте /me и выберите себя. Затем откройте /inline.",
+                                 reply_markup=inline_menu(private=message.chat.type == "private"))
+            return
+        if command.args == "inline":
+            await cmd_inline(message)
+            return
+    mmr_pad.forget(message.chat.id, _presser(message))
+    await message.answer("Меню", reply_markup=main_menu())
 
 
-ADD_PROMPT = "➕ Ответьте ссылкой или ID. Имя и MMR — по желанию."
-ADD_EXAMPLE = "Пример: dotabuff.com/players/123456 Вася 5400"
-SETMMR_PROMPT = "✏️ Задать MMR игрока {name} (id {account}): ответьте числом."
-HERO_PROMPT = "🔎 Ответьте названием героя, например Axe."
-MATCHID_PROMPT = "🔢 Ответьте ID матча (8+ цифр) или ссылкой на матч."
-FIND_PROMPT = "🔎 Ответьте ID матча, ID игрока или ссылкой (Dotabuff / OpenDota / Stratz / Steam)."
+ADD_PROMPT = "Ответьте на это сообщение ссылкой или ID игрока."
+ADD_EXAMPLE = "Или: /add 123456 Вася 5400"
+HERO_PROMPT = "Ответьте на это сообщение названием героя, например Axe."
+MATCHID_PROMPT = "Ответьте на это сообщение ID или ссылкой на матч."
+FIND_PROMPT = "Ответьте на это сообщение ID игрока, матча или ссылкой."
 _SETMMR_RE = re.compile(r"^✏️ Задать MMR игрока .+ \(id (\d+)\)")
 
 
 async def _prompt_add(message: Message) -> None:
-    await message.answer(
-        f"{ADD_PROMPT}\n{ADD_EXAMPLE}",
-        reply_markup=ForceReply(force_reply=True, input_field_placeholder="ссылка или ID  Имя  MMR"),
-    )
+    await message.answer(f"{ADD_PROMPT}\n{ADD_EXAMPLE}", reply_markup=nav_menu())
 
 
 async def _prompt_hero(message: Message) -> None:
-    await message.answer(HERO_PROMPT, reply_markup=ForceReply(force_reply=True, input_field_placeholder="Axe"))
+    await message.answer(HERO_PROMPT, reply_markup=nav_menu())
 
 
 async def _prompt_find(message: Message) -> None:
-    await message.answer(FIND_PROMPT, reply_markup=ForceReply(force_reply=True, input_field_placeholder="ID или ссылка"))
+    await message.answer(FIND_PROMPT, reply_markup=nav_menu())
 
 
 # Кнопка меню → вопрос над списком игроков (ответ — `pp:<действие>:<account_id>`).
@@ -456,13 +533,14 @@ PICK_PROMPTS = {
     "heroes": "🦸 Чьих героев показать?",
     "roles": "🎯 Чьи позиции показать?",
     "steam": "🎭 Чей Steam-профиль показать?",
-    "setmmr": "✏️ Кому задать MMR?",
+    "setmmr": "Чей MMR изменить?",
+    "double": "Дабл-даун: чей последний матч?",
     "remove": "🗑️ Кого удалить из пати?",
 }
 
 
 async def _prompt_matchid(message: Message) -> None:
-    await message.answer(MATCHID_PROMPT, reply_markup=ForceReply(force_reply=True, input_field_placeholder="7812345678"))
+    await message.answer(MATCHID_PROMPT, reply_markup=nav_menu())
 
 
 async def _ask_match(message: Message, storage: Storage, user_id: Optional[int] = None) -> None:
@@ -474,13 +552,6 @@ async def _ask_match(message: Message, storage: Storage, user_id: Optional[int] 
     await message.answer(
         "🎯 Чей последний матч разобрать?",
         reply_markup=players_picker(players, "match", extra=extra, me=_my_account(players, user_id)),
-    )
-
-
-async def _prompt_setmmr(message: Message, player) -> None:
-    await message.answer(
-        SETMMR_PROMPT.format(name=player.display_name, account=player.account_id),
-        reply_markup=ForceReply(force_reply=True, input_field_placeholder="например 5300"),
     )
 
 
@@ -555,7 +626,8 @@ async def _roster_text(storage: Storage, chat_id: int) -> str:
 
 @router.message(Command("list"))
 async def cmd_list(message: Message, storage: Storage) -> None:
-    await message.answer(await _roster_text(storage, message.chat.id), parse_mode="HTML", reply_markup=list_actions())
+    if await _has_players(message, storage):
+        await message.answer(await _roster_text(storage, message.chat.id), parse_mode="HTML", reply_markup=list_actions())
 
 
 @router.message(Command("remove"))
@@ -567,7 +639,7 @@ async def cmd_remove(message: Message, command: CommandObject, storage: Storage,
         return
     player = storage.get_player(message.chat.id, name)
     if player is None:
-        await message.answer(NOT_FOUND_TEXT)
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     await _confirm_remove(message, player)
 
@@ -575,8 +647,8 @@ async def cmd_remove(message: Message, command: CommandObject, storage: Storage,
 async def _confirm_remove(message, player) -> None:
     """Удаление стирает историю — всегда через подтверждение (права проверяются при нажатии «Да»)."""
     await message.answer(
-        f"🗑️ Удалить игрока {player.display_name}? История его матчей будут стёрты.",
-        reply_markup=confirm_remove(player.account_id),
+        f"🗑️ Удалить игрока {player.display_name}? История игрока в чате будет удалена.",
+        reply_markup=confirm_remove(player.account_id, player.id),
     )
 
 
@@ -589,21 +661,33 @@ async def _may_remove(message, storage: Storage, player, user, bot) -> bool:
 
 @router.message(Command("setmmr"))
 async def cmd_setmmr(message: Message, command: CommandObject, storage: Storage) -> None:
-    if not (command.args or "").strip():
+    mmr_pad.forget(message.chat.id, _presser(message))
+    args = " ".join((command.args or "").split())
+    if not args:
         if await _has_players(message, storage):
-            await _ask_player(message, storage, "setmmr", "Выберите игрока, чтобы задать MMR:")
+            await _ask_player(message, storage, "setmmr", PICK_PROMPTS["setmmr"], _presser(message))
+        return
+    # В том числе «Вася 2»: при совпадении полного ника не затираем MMR другого игрока числом 2.
+    player = storage.get_player(message.chat.id, args)
+    if player is None and args.startswith("@"):
+        player = storage.get_player(message.chat.id, args[1:])
+    if player is not None:
+        await mmr_pad.open_pad(message, player, getattr(message, "from_user", None))
         return
     try:
-        name, mmr = cmd.parse_name_and_mmr(command.args or "")
+        name, mmr = cmd.parse_name_and_mmr(args)
     except ValueError as exc:
-        await message.answer(f"⚠️ {exc}")
+        hint = NOT_FOUND_TEXT if " " not in args else f"⚠️ {exc}"
+        await message.answer(hint, reply_markup=mmr_retry_menu())
         return
     player = storage.get_player(message.chat.id, name)
+    if player is None and name.startswith("@"):
+        player = storage.get_player(message.chat.id, name[1:])
     if player is None:
-        await message.answer(NOT_FOUND_TEXT)
+        await message.answer(NOT_FOUND_TEXT, reply_markup=mmr_retry_menu())
         return
     before, after = set_player_mmr(storage, message.chat.id, player, mmr, int(time.time()))
-    await message.answer(render_mmr_set(player.display_name, mmr, before, after), parse_mode="HTML")
+    await message.answer(render_mmr_set(player.display_name, mmr, before, after), parse_mode="HTML", reply_markup=nav_menu())
 
 
 @router.message(Command("setstep"))
@@ -633,32 +717,48 @@ async def cmd_settime(message: Message, command: CommandObject, storage: Storage
     await message.answer(f"✅ Сводка в {hour:02d}:00 ({tz_label(tz)})")
 
 
+async def _choose_me(message, storage: Storage, user_id: int):
+    players = storage.list_players(message.chat.id)
+    if not players:
+        await message.answer(NO_PLAYERS, reply_markup=empty_party_menu())
+        return
+    mine = next((player for player in players if player.tg_user_id == user_id), None)
+    hint = f"Вы: {mine.display_name}" if mine else "Выберите свой профиль."
+    # Кнопкой в общей группе может воспользоваться и другой, уже привязанный участник.
+    unlink = [[InlineKeyboardButton(text="Отвязать меня", callback_data="pp:meoff:0")]]
+    await message.answer(hint, reply_markup=players_picker(players, "me", extra=unlink, me=mine.account_id if mine else None))
+
+
 @router.message(Command("me"))
 async def cmd_me(message: Message, command: CommandObject, storage: Storage, bot: Bot) -> None:
     """`/me ник` — привязать свой Telegram к игроку (для тега с MMR); `/me off` — отвязать."""
     user = message.from_user
     if user is None or message.chat.type == "private":
-        await message.answer("🙋 Команда работает в группе.")
+        await message.answer("Отправьте /me в группе с ботом и выберите себя.", reply_markup=inline_menu(private=True))
         return
     name = (command.args or "").strip()
     if name.lower() in {"off", "выкл"}:
         await _unlink_me(message, storage, bot, user)
         return
     if not name:
-        mine = next((p for p in storage.list_players(message.chat.id) if p.tg_user_id == user.id), None)
-        hint = f"Вы — {mine.display_name}. Отвязать: /me off" if mine else "Формат: /me ник (ник из /list)"
-        await message.answer(hint)
+        await _choose_me(message, storage, user.id)
         return
     player = storage.get_player(message.chat.id, name.lstrip("@"))
     if player is None:
-        await message.answer(NOT_FOUND_TEXT)
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     await _link_me(message, storage, bot, user, player)
 
 
 async def _link_me(message, storage: Storage, bot: Bot, user, player) -> None:
     """Привязать аккаунт `user` к игроку и сразу поставить тег, если теги в чате включены."""
-    storage.link_user(message.chat.id, player.id, user.id)
+    if user is None or getattr(user, "is_bot", False):
+        await message.answer("Выберите профиль со своего аккаунта.", reply_markup=nav_menu())
+        return
+    if not storage.link_user(message.chat.id, player.id, user.id, replace=False):
+        await message.answer("Профиль недоступен. Если он занят, его владелец может отвязаться через /me off.",
+                             reply_markup=nav_menu())
+        return
     note = ""
     if storage.get_or_create_chat(message.chat.id).tag_mmr:
         await sync_member_tags(bot, storage, message.chat.id, int(time.time()), retry_refused=True)
@@ -706,7 +806,7 @@ async def cmd_tags(message: Message, command: CommandObject, storage: Storage, b
 async def _has_players(message: Message, storage: Storage) -> bool:
     if storage.list_players(message.chat.id):
         return True
-    await message.answer(NO_PLAYERS)
+    await message.answer(NO_PLAYERS, reply_markup=empty_party_menu())
     return False
 
 
@@ -793,7 +893,7 @@ async def _reply_with_period(message: Message, kind: str, prefix: str, storage: 
     """Герои/позиции игрока картинкой + ряд кнопок периода и «📝 Текстом» (edit=True — правим сообщение с кнопкой)."""
     player = storage.get_player(message.chat.id, name)
     if player is None:
-        await message.answer(NOT_FOUND_TEXT)
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     status = await _progress(message, WAIT, "upload_photo")
     try:
@@ -805,7 +905,7 @@ async def _reply_with_period(message: Message, kind: str, prefix: str, storage: 
         return
     if board is None:
         await _delete(status)
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     markup = with_text_button(period_buttons(prefix, player.account_id, period), prefix, player.account_id, period)
     await _reply_image(message, board, markup, status, edit=edit)
@@ -832,30 +932,54 @@ async def do_match(message: Message, storage: Storage, od: OpenDota, name, match
         await message.answer(FAILED, reply_markup=nav_menu())
         return
     full = board.png is None and board.match_id is not None  # одна карточка из кэша — даём путь к полной
-    await _reply_image(message, board, match_photo_buttons(board.match_id, board.focus, full=full), status)
+    markup = match_photo_buttons(board.match_id, board.focus, full=full) if board.match_id else nav_menu()
+    await _reply_image(message, board, markup, status)
 
 
-async def do_match_list(message: Message, storage: Storage, account: str, offset: int) -> None:
+async def do_match_list(message: Message, storage: Storage, account: str, offset: int, *, changed=False) -> None:
     """Матчи игрока картинкой (новые сверху, по 10): у строки номер, кнопка с той же цифрой открывает матч."""
     status = await _progress(message, WAIT, "upload_photo")
-    page = await match_list_board(storage, message.chat.id, account, offset)
+    try:
+        page = await match_list_board(storage, message.chat.id, account, offset)
+    except Exception:
+        log.exception("Ошибка сборки истории матчей для чата %s", message.chat.id)
+        await _delete(status)
+        await message.answer(FAILED, reply_markup=nav_menu())
+        return
     if page is None:
         await _delete(status)
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     board, account_id, offset, total = page
     count = min(MATCHES_PAGE, max(total - offset, 0))
-    await _reply_image(message, board, match_list_buttons(account_id, offset, count, total), status)
+    if changed:
+        note = "Список обновился. Выберите матч заново." if count else "Список обновился."
+        board.text = f"{board.text}\n{note}"
+        if board.caption:
+            board.caption = f"{board.caption}\n{note}"
+    markup = match_list_buttons(account_id, offset, count, total, snapshot=board.snapshot)
+    await _reply_image(message, board, markup, status)
 
 
 async def do_match_pick(message: Message, storage: Storage, od: OpenDota, account: str, offset: int, n: int,
                         stratz=None) -> None:
     """Цифра под списком матчей: матч с этим номером картинкой на месте, цифры остаются — можно переключаться."""
     page = await asyncio.to_thread(player_page, storage, message.chat.id, account, offset)
-    if page is None or not 1 <= n <= len(page[1]):
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
+    if page is None:
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     player, matches, offset, total = page
+    snapshot = history_snapshot(player.id, matches)
+    markup = getattr(message, "reply_markup", None)
+    # В новой игре номера смещаются; старую раскладку без отпечатка тоже обновляем один раз.
+    expected = f"ml:{player.account_id}:{offset}:{snapshot}"
+    if markup and not any(button.callback_data == expected or (button.callback_data or "").startswith(expected + ":")
+                          for row in markup.inline_keyboard for button in row):
+        await do_match_list(message, storage, player.display_name, offset, changed=True)
+        return
+    if not 1 <= n <= len(matches):
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
+        return
     match_id = matches[n - 1]["match_id"]
     status = await _progress(message, WAIT, "upload_photo")
     try:
@@ -865,7 +989,8 @@ async def do_match_pick(message: Message, storage: Storage, od: OpenDota, accoun
         await _delete(status)
         await message.answer(FAILED, reply_markup=nav_menu())
         return
-    markup = match_list_buttons(player.account_id, offset, len(matches), total, current=n, match_id=match_id)
+    markup = match_list_buttons(player.account_id, offset, len(matches), total, current=n, match_id=match_id,
+                                snapshot=snapshot)
     await _reply_image(message, board, markup, status)
 
 
@@ -874,7 +999,7 @@ async def do_match_detail(message: Message, storage: Storage, account: str, matc
     player = storage.get_player(message.chat.id, account)
     row = storage.get_match(player.id, match_id) if player else None
     if row is None:
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     tz = storage.get_or_create_chat(message.chat.id).tz
     await message.answer(render_match_card({"player": player, "match": row}, tz), parse_mode="HTML",
@@ -888,7 +1013,9 @@ async def _text_match(storage: Storage, od: OpenDota, chat_id: int, args: list[s
         match_id, account = int(args[0]), int(args[1])
     except (IndexError, ValueError):
         return None
-    player = storage.get_player(chat_id, str(account)) if account else None
+    if not 0 < match_id < 1 << 63 or not 0 <= account <= 0xFFFFFFFF:
+        return None
+    player = storage.get_player_by_account_id(chat_id, account) if account else None
     return await render_match_board(storage, od, chat_id, player.display_name if player else None, match_id, stratz)
 
 
@@ -972,6 +1099,8 @@ async def _text_lookup(storage: Storage, od: OpenDota, chat_id: int, args: list[
         account_id = int(args[0])
     except (IndexError, ValueError):
         return None
+    if not 0 < account_id <= 0xFFFFFFFF:
+        return None
     return (await player_lookup_board(storage, od, chat_id, account_id, stratz, image=False)).text
 
 
@@ -984,7 +1113,15 @@ async def on_text_view(message: Message, storage: Storage, od: OpenDota, args: l
     view = TEXT_VIEWS.get(args[0]) if args else None
     if view is None:
         return
-    await _reply_board(message, view(storage, od, message.chat.id, args[1:], stratz))
+    values = args[1:]
+    if args[0] in {"player", "hp", "rp", "mu"} and values and not (args[0] == "mu" and values[0] == "0"):
+        player = _callback_player(storage, message.chat.id, values[0])
+        if not player:
+            await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
+            return
+        values[0] = player.display_name
+    if not await _reply_board(message, view(storage, od, message.chat.id, values, stratz)):
+        return  # Фотография и «Текстом» остаются доступны для повтора.
     try:
         await message.edit_reply_markup(reply_markup=without_text_button(getattr(message, "reply_markup", None)))
     except Exception:
@@ -1004,7 +1141,7 @@ async def do_player_card(message: Message, storage: Storage, od: OpenDota, name:
         return
     if board is None:
         await _delete(status)
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     markup = with_text_button(player_actions(player.account_id), "player", player.account_id) if player else nav_menu()
     await _reply_image(message, board, markup, status)
@@ -1044,7 +1181,7 @@ async def do_matchups(message: Message, storage: Storage, od: Optional[OpenDota]
                       stratz=None, edit: bool = False) -> None:
     """Против каких героев тяжело и с кем в команде лучше (игрок или вся пати) + периоды и «📝 Текстом»."""
     if name and storage.get_player(message.chat.id, name) is None:
-        await message.answer(NOT_FOUND_TEXT)
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     status = await _progress(message, WAIT, "upload_photo")
     try:
@@ -1056,7 +1193,7 @@ async def do_matchups(message: Message, storage: Storage, od: Optional[OpenDota]
         return
     if board is None:
         await _delete(status)
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     markup = with_text_button(period_buttons("mu", board.account_id, period), "mu", board.account_id, period)
     await _reply_image(message, board, markup, status, edit=edit)
@@ -1081,11 +1218,7 @@ async def do_graph(
         await _delete(status)
         return
     png, caption = result
-    await message.answer_photo(
-        BufferedInputFile(png, filename="mmr.png"), caption=caption, parse_mode="HTML",
-        reply_markup=graph_buttons(period, by_games),
-    )
-    await _delete(status)  # «⏳ Считаю…» исчезает, когда график уже отправлен
+    await _reply_image(message, ImageBoard(caption, png, caption), graph_buttons(period, by_games), status)
 
 
 async def edit_graph(
@@ -1100,14 +1233,11 @@ async def edit_graph(
     try:
         if result is None:
             await message.edit_caption(
-                caption="💤 За период игр не было.", reply_markup=graph_buttons(period, by_games)
+                caption="💤 За период игр не было. На графике остался предыдущий период.", reply_markup=graph_buttons(period, by_games)
             )
             return
         png, caption = result
-        await message.edit_media(
-            InputMediaPhoto(media=BufferedInputFile(png, filename="mmr.png"), caption=caption, parse_mode="HTML"),
-            reply_markup=graph_buttons(period, by_games),
-        )
+        await _reply_image(message, ImageBoard(caption, png, caption), graph_buttons(period, by_games), edit=True)
     except Exception as exc:
         if "not modified" in str(exc):
             return  # тот же период — картинка не изменилась
@@ -1125,7 +1255,7 @@ async def do_steam(message: Message, storage: Storage, od: OpenDota, name: str) 
     """Аватарка + текущий ник из профиля Steam (через OpenDota) одним сообщением."""
     player = storage.get_player(message.chat.id, name)
     if player is None:
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
         return
     status = await _progress(message, WAIT)
     try:
@@ -1187,7 +1317,7 @@ async def cmd_heroes(message: Message, command: CommandObject, storage: Storage,
     elif find_hero(name) is not None:
         await do_hero(message, storage, od, name, period, stratz)
     else:
-        await message.answer(f"🔍 Не нашёл ни игрока, ни героя «{name}». Список: /list. Героя пишите по-английски: /heroes Axe")
+        await message.answer("🔍 Не нашёл игрока или героя. Пример: /heroes Axe", reply_markup=missing_player_menu())
 
 
 @router.message(Command("matchups"))
@@ -1342,13 +1472,20 @@ async def cmd_find(message: Message, command: CommandObject, storage: Storage, o
 
 def _is_reply_to_prompt(message: Message) -> bool:
     reply = message.reply_to_message
-    return bool(reply and reply.from_user and reply.from_user.is_bot and reply.text and message.text
-                and not message.text.startswith("/"))
+    if not (reply and reply.from_user and reply.from_user.is_bot and reply.text and message.text
+            and not message.text.startswith("/")):
+        return False
+    if getattr(message, "bot", None) and reply.from_user.id != message.bot.id:
+        return False
+    return reply.text.startswith((ADD_PROMPT, HERO_PROMPT, FIND_PROMPT, MATCHID_PROMPT)) or bool(_SETMMR_RE.match(reply.text))
 
 
 @router.message(F.reply_to_message, F.text, _is_reply_to_prompt)
 async def on_prompt_reply(message: Message, storage: Storage, od: OpenDota, stratz=None) -> None:
     prompt = message.reply_to_message.text or ""
+    if not _is_reply_to_prompt(message):
+        return
+    await _delete(message.reply_to_message)
     if prompt.startswith(ADD_PROMPT):
         await do_add(message, storage, od, message.text or "", stratz)
         return
@@ -1365,36 +1502,25 @@ async def on_prompt_reply(message: Message, storage: Storage, od: OpenDota, stra
             return
         await do_match(message, storage, od, name, match_id, stratz)
         return
-    match = _SETMMR_RE.match(prompt)
-    if match is None:
-        return
-    player = storage.get_player(message.chat.id, match.group(1))
-    if player is None:
-        await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
-        return
-    # Ответ на подсказку одноразовый: удаляем её сразу после первого ответа,
-    # чтобы старое сообщение не перехватывало следующие обычные сообщения.
-    await _delete(message.reply_to_message)
-    try:
-        mmr = cmd.parse_mmr_value(message.text or "")
-    except ValueError as exc:
-        await message.answer(f"⚠️ {exc}\nЗапустите /setmmr ещё раз, если хотите повторить ввод.", reply_markup=nav_menu())
-        return
-    before, after = set_player_mmr(storage, message.chat.id, player, mmr, int(time.time()))
-    await message.answer(render_mmr_set(player.display_name, mmr, before, after), parse_mode="HTML",
-                         reply_markup=nav_menu())
+    # Старый ForceReply не имеет владельца. Не принимаем произвольный ответ за подтверждение.
+    await message.answer("Старый ввод закрыт. Новый: /setmmr", reply_markup=nav_menu())
 
 
 # --- кнопки -------------------------------------------------------------
 
-async def _on_settings(message: Message, storage: Storage, args: list[str], bot=None, user=None) -> None:
+async def _on_settings(message: Message, storage: Storage, args: list[str], bot=None, user=None,
+                       *, personal=False) -> None:
     """Кнопки настроек (`s:<что>:<значение>`): меняем значение и правим сообщение на месте."""
     chat_id = message.chat.id
     chat = storage.get_or_create_chat(chat_id)
-    before = {"mmr_step": chat.mmr_step, "digest_hour": chat.digest_hour, "tz": chat.tz,
-              "notify_steam": chat.notify_steam, "notify_games": chat.notify_games}
+    fields = ("mmr_step", "digest_hour", "tz", "notify_steam", "notify_start", "notify_games",
+              "notify_weekly", "notify_leaders", "notify_digest", "prefer_text", "admin_only", "tag_mmr")
+    before = {k: getattr(chat, k) for k in fields}
     what = args[0] if args else ""
     value = args[1] if len(args) > 1 else ""
+    if what == "zones":
+        await _InPlace(message).answer("Часовой пояс", reply_markup=timezone_menu(chat))
+        return
     if what != "noop" and not await _can_manage(message, storage, user, bot):
         return
     try:
@@ -1429,17 +1555,21 @@ async def _on_settings(message: Message, storage: Storage, args: list[str], bot=
     except ValueError:
         return
     chat = storage.get_or_create_chat(chat_id)
-    after = {"mmr_step": chat.mmr_step, "digest_hour": chat.digest_hour, "tz": chat.tz,
-             "notify_steam": chat.notify_steam, "notify_games": chat.notify_games}
+    after = {k: getattr(chat, k) for k in fields}
     if what != "noop" and before != after:
         actor = user or getattr(message, "from_user", None)
         storage.record_action("chat.settings_changed", chat_id=chat_id,
                               actor_user_id=getattr(actor, "id", None), actor_name=getattr(actor, "full_name", None),
                               target_type="chat", target_id=str(chat_id), before=before, after=after)
-    try:
-        await message.edit_text(render_settings(chat), parse_mode="HTML", reply_markup=settings_menu(chat))
-    except Exception:
-        pass  # «message is not modified» — значение не изменилось
+    # Планировщик и команды читают флаги чата, а не таблицу user_settings. В личке держим их согласованными.
+    if getattr(message.chat, "type", None) == "private" and user:
+        field = {"images": "prefer_text", "steam": "notify_steam", "games": "notify_games"}.get(what)
+        if field:
+            storage.set_user_setting(user.id, field, getattr(chat, field))
+    if personal:
+        await _InPlace(message).answer("Личные настройки", reply_markup=profile_menu(chat))
+    else:
+        await _InPlace(message).answer(render_settings(chat), parse_mode="HTML", reply_markup=settings_menu(chat))
 
 
 @router.message(Command("status"))
@@ -1463,50 +1593,177 @@ async def cmd_settings(message: Message, storage: Storage) -> None:
     await message.answer(render_settings(chat), parse_mode="HTML", reply_markup=settings_menu(chat))
 
 
-@router.callback_query(lambda c: bool(c.data) and c.data.split(":")[0] in {"m", "pp", "hp", "rp", "mu", "x", "s", "g", "r", "c", "mt", "tx", "mx", "ml", "md", "mv", "lk", "pr", "ad"})
-async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stratz=None, owner_user_ids=frozenset()) -> None:
-    await query.answer()  # убрать «часики» на кнопке
-    message = query.message
-    if message is None:
-        return
-    kind, args = parse_callback(query.data)
+def _callback_player(storage: Storage, chat_id: int, key: str):
+    """У кнопки всегда account_id. В команде приоритет по-прежнему у ника, даже числового."""
+    account = cmd.callback_number(key, maximum=0xFFFFFFFF)
+    return storage.get_player_by_account_id(chat_id, account) if account else None
 
+
+async def _on_player(query, message, storage, od, pick, key, stratz, expected_id=None):
+    chat_id = message.chat.id
+    if pick == "match" and key == "last":
+        await do_match(message, storage, od, None, None, stratz)
+        return
+    if pick == "meoff" and key == "0":
+        if message.chat.type == "private":
+            await message.answer("Откройте /me в группе.", reply_markup=nav_menu())
+        else:
+            await _unlink_me(message, storage, query.bot, query.from_user)
+        return
+    selected = _callback_player(storage, chat_id, key)
+    if not selected:
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
+        return
+    name = selected.display_name
+    if pick == "matches":
+        await do_match_list(message, storage, name, 0)
+    elif pick in {"heroes", "roles"}:
+        action = do_player_heroes if pick == "heroes" else do_roles
+        await action(message, storage, od, name, "all", stratz)
+    elif pick == "player":
+        await do_player_card(message, storage, od, name, stratz)
+    elif pick == "steam":
+        await do_steam(message, storage, od, name)
+    elif pick == "remove":
+        await _confirm_remove(message, selected)
+    elif pick == "me":
+        if message.chat.type == "private":
+            await message.answer("Откройте /me в группе.", reply_markup=nav_menu())
+        else:
+            await _link_me(message, storage, query.bot, query.from_user, selected)
+    elif pick == "match":
+        await do_match(message, storage, od, name, None, stratz)
+    elif pick == "rmyes":
+        if expected_id is not None and selected.id != expected_id:
+            await message.answer("Профиль добавили заново. Удаление отменено.", reply_markup=nav_menu())
+            return
+        # Старое подтверждение в чате не содержало ID записи. Запросим новое вместо удаления вслепую.
+        date = getattr(message, "date", None)
+        if expected_id is None and (getattr(message, "reply_markup", None)
+                                    or (date is not None and date.timestamp() < selected.created_ts)):
+            await _confirm_remove(message, selected)
+            return
+        actor = getattr(query, "from_user", None)
+        if not await _may_remove(message, storage, selected, actor, getattr(query, "bot", None)):
+            return
+        # Пока Telegram проверял права, игрок мог быть удалён либо заменён.
+        current = _callback_player(storage, chat_id, key)
+        if not current or current.id != selected.id or not storage.remove_player(chat_id, current.display_name):
+            await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
+            return
+        storage.record_action("player.removed", chat_id=chat_id, actor_user_id=getattr(actor, "id", None),
+                              actor_name=getattr(actor, "full_name", None), target_type="player",
+                              target_id=str(current.account_id), metadata={"name": current.display_name})
+        await message.answer(f"🗑️ {current.display_name} удалён.", reply_markup=nav_menu())
+    elif pick == "setmmr":
+        await mmr_pad.open_pad(message, selected, getattr(query, "from_user", None))
+    elif pick == "double":
+        result = doubles.toggle(storage, chat_id, selected, None, int(time.time()))
+        text = doubles.describe(name, result) if result else doubles.NO_MATCH
+        await message.answer(text, parse_mode="HTML", reply_markup=nav_menu())
+
+
+async def _on_page(message, storage, od, stratz, kind, args):
+    if kind == "ml" and len(args) in {3, 4} and re.fullmatch(r"[0-9a-f]{12}", args[2]):
+        # На открытом матче «Обновить» повторяет его запрос; «Список» по-прежнему возвращает к истории.
+        if len(args) == 4:
+            kind = "mv"
+        args = [*args[:2], *args[3:]]
+    if len(args) != (2 if kind == "ml" else 3):
+        return
+    values = [cmd.callback_number(value, minimum=0) for value in args[1:]]
+    if None in values:
+        return
+    player = _callback_player(storage, message.chat.id, args[0])
+    if not player:
+        await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
+        return
+    if kind == "ml":
+        await do_match_list(message, storage, player.display_name, values[0])
+    elif kind == "mv":
+        await do_match_pick(message, storage, od, player.display_name, *values, stratz)
+    elif kind == "md" and values[0]:
+        await do_match_detail(message, storage, player.display_name, *values)
+
+
+async def _switch_match(query, storage, od, stratz, args):
+    """Поддержка старой кнопки ms: открывает полную карточку именно этого матча."""
+    if len(args) != 3 or args[2] not in {"0", "1"}:
+        return
+    match_id = cmd.callback_number(args[0])
+    account = cmd.callback_number(args[1], minimum=0, maximum=0xFFFFFFFF)
+    if not match_id or account is None:
+        return
+    message = query.message
+    chat = message.chat.id
+    previous = getattr(message, "reply_markup", None)
+    if previous and not any(b.callback_data == query.data for row in previous.inline_keyboard for b in row):
+        return  # старый callback после перехода на другой матч
+    who = storage.get_player_by_account_id(chat, account) if account else None
+    status = await _progress(_InPlace(message), WAIT, "upload_photo")
+    try:
+        board = await match_board(storage, od, chat, who.display_name if who else None, match_id, stratz,
+                                  image=True)
+    except Exception:
+        log.exception("Не удалось переключить вид матча %s", match_id)
+        await _delete(status)
+        await message.answer(FAILED, reply_markup=nav_menu())
+        return
+    if board.png is None:
+        # При сбое сохраняем уже открытое табло и кнопку повтора. Не удаляем его ради сообщения об ошибке.
+        await _delete(status)
+        await _send_chunks(message, board.text, nav_menu())
+        return
+    base = previous or match_photo_buttons(match_id, board.focus)
+    markup = without_match_view(base)
+    await _reply_image(message, board, markup, status, edit=True)
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.split(":")[0] in {"ms", "mm", "m", "pp", "hp", "rp", "mu", "x", "s", "g", "r", "c", "mt", "tx", "mx", "ml", "md", "mv", "lk", "pr", "ad"})
+async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stratz=None, owner_user_ids=frozenset()) -> None:
+    message = query.message
+    kind, args = parse_callback(query.data)
+    if message is None or isinstance(message, InaccessibleMessage):
+        await query.answer("Сообщение недоступно. Откройте /menu.")
+        return
+    if kind == "mm":
+        await mmr_pad.handle(query, storage, _InPlace(message))
+        return
+    await query.answer()
     if kind == "x":
+        if args != ["close"]:
+            return
         await _delete(message)
         return
 
     if kind == "pr":
         if message.chat.type != "private" or query.from_user is None:
             return
-        settings = storage.get_or_create_user_settings(query.from_user.id)
-        what = args[0] if args else ""
-        if what == "steam":
-            settings = storage.set_user_setting(query.from_user.id, "notify_steam", not settings.notify_steam)
-        elif what == "games":
-            settings = storage.set_user_setting(query.from_user.id, "notify_games", not settings.notify_games)
-        elif what == "images":
-            settings = storage.set_user_setting(query.from_user.id, "prefer_text", not settings.prefer_text)
-        await message.edit_text("👤 Ваши настройки уведомлений:", reply_markup=profile_menu(settings))
+        what = args[0] if len(args) == 1 else ""
+        if what in {"steam", "games", "images"}:
+            await _on_settings(message, storage, args, getattr(query, "bot", None), query.from_user, personal=True)
         return
 
     if kind == "ad":
         if message.chat.type != "private" or query.from_user is None or query.from_user.id not in owner_user_ids:
             return
+        message = _InPlace(message)
         what = args[0] if args else ""
         if what == "logs":
             rows = storage.list_audit_events(20)
             text = "🧾 <b>Последние действия</b>\n" + "\n".join(
-                f"• {time.strftime('%d.%m %H:%M', time.localtime(r['ts']))} {r['action']} · {r['actor_user_id'] or 'система'}"
+                f"• {time.strftime('%d.%m %H:%M', time.localtime(r['ts']))} {html.escape(str(r['action']))} · {r['actor_user_id'] or 'система'}"
                 for r in rows
             ) if rows else "🧾 Журнал действий пуст."
-            await message.edit_text(text, parse_mode="HTML", reply_markup=admin_menu())
+            await message.answer(text, parse_mode="HTML", reply_markup=admin_menu())
         elif what == "chats":
             chats = storage.list_chats()
-            await message.edit_text(f"👥 Активных/известных чатов: <b>{len(chats)}</b>", parse_mode="HTML", reply_markup=admin_menu())
+            await message.answer(f"Активных чатов: <b>{len(chats)}</b>", parse_mode="HTML", reply_markup=admin_menu())
         elif what == "status":
-            await message.edit_text(f"📊 База: <code>{storage.db_path}</code>\nЧатов: <b>{len(storage.list_chats())}</b>", parse_mode="HTML", reply_markup=admin_menu())
+            total = len(storage.list_chats(include_inactive=True))
+            await message.answer(f"База доступна · чатов: <b>{total}</b>", parse_mode="HTML", reply_markup=admin_menu())
         else:
-            await message.edit_text("🛠 Админ-панель", reply_markup=admin_menu())
+            await message.answer("Админ-панель", reply_markup=admin_menu())
         return
 
     if kind == "s":
@@ -1525,17 +1782,20 @@ async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stra
             await do_contest(message, storage, od, period, stratz, edit=True)  # меняем период на месте
         return
 
+    if kind == "ms":
+        await _switch_match(query, storage, od, stratz, args)
+        return
+
     if kind == "mx":  # «🎮 Весь матч» под оповещением: тот же разбор, что и /match <id>
-        try:
-            match_id = int(args[0])
-        except (IndexError, ValueError):
+        match_id = cmd.callback_number(args[0]) if len(args) in (1, 2) else None
+        if not match_id:
             return
-        focus = storage.get_player(message.chat.id, args[1]) if len(args) > 1 else None
+        focus = _callback_player(storage, message.chat.id, args[1]) if len(args) == 2 else None
         await do_match(message, storage, od, focus.display_name if focus else None, match_id, stratz)
         return
 
     if kind == "lk":  # кнопки под карточкой игрока не из пати: «➕ Добавить в пати»
-        if len(args) == 2 and args[0] == "add" and args[1].isdigit():
+        if len(args) == 2 and args[0] == "add" and args[1].isascii() and args[1].isdigit() and 0 < int(args[1]) <= 0xFFFFFFFF:
             if storage.get_player_by_account_id(message.chat.id, int(args[1])) is not None:
                 await message.answer("Этот игрок уже в пати.", reply_markup=nav_menu())
             else:
@@ -1543,16 +1803,7 @@ async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stra
         return
 
     if kind in {"ml", "md", "mv"}:  # список матчей игрока, его матч и карточка — правят то же сообщение
-        try:
-            numbers = [int(a) for a in args[1:]]
-            if kind == "ml" and len(numbers) == 1:
-                await do_match_list(_InPlace(message), storage, args[0], numbers[0])
-            elif kind == "mv" and len(numbers) == 2:
-                await do_match_pick(_InPlace(message), storage, od, args[0], numbers[0], numbers[1], stratz)
-            elif kind == "md" and len(numbers) == 2:
-                await do_match_detail(_InPlace(message), storage, args[0], numbers[0], numbers[1])
-        except ValueError:
-            pass
+        await _on_page(_InPlace(message), storage, od, stratz, kind, args)
         return
 
     if kind in {"tx", "mt"}:  # mt — прежний формат кнопки «Текстом» под матчем (сообщения уже в чатах)
@@ -1566,8 +1817,7 @@ async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stra
             if getattr(message, "photo", None):
                 await edit_graph(message, storage, od, period, stratz, by_games)  # график меняется на месте
             else:
-                await _delete(message)
-                await do_graph(message, storage, od, period, stratz, by_games)
+                await do_graph(_InPlace(message), storage, od, period, stratz, by_games)
         return
 
     # переход в другой раздел и смена периода правят то же сообщение на месте — чат не засоряется
@@ -1576,6 +1826,8 @@ async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stra
 
     if kind == "m":
         action = args[0] if args else "menu"
+        if action in {"menu", "setmmr"}:
+            mmr_pad.forget(message.chat.id, _presser(query))
         if action in {"go", "status", "last"}:  # отвечают новым сообщением и зависят от того, кто нажал
             raw, user = query.message, query.from_user
             if action == "go":
@@ -1587,13 +1839,13 @@ async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stra
                 await do_match(raw, storage, od, mine.display_name if mine else None, None, stratz)
             return
         if action == "menu":
-            await message.answer("📋 Выберите раздел:", reply_markup=main_menu())
+            await message.answer("Меню", reply_markup=main_menu())
         elif action == "c":
             key = args[1] if len(args) > 1 else ""
             if key in CATEGORIES:
-                await message.answer(f"{category_title(key)} — выберите действие:", reply_markup=category_menu(key))
+                await message.answer(category_title(key), reply_markup=category_menu(key))
             else:
-                await message.answer("📋 Выберите раздел:", reply_markup=main_menu())
+                await message.answer("Меню", reply_markup=main_menu())
         elif action == "season":
             await do_season(message, storage, od, stratz)
         elif action == "hall":
@@ -1616,25 +1868,20 @@ async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stra
             if message.chat.type != "private":
                 await message.answer("👤 Личные настройки доступны только в личном чате с ботом.")
             else:
-                await message.answer("👤 Ваши настройки уведомлений:", reply_markup=profile_menu(storage.get_or_create_user_settings(query.from_user.id)))
-        elif action == "settings":
+                await message.answer("Личные настройки", reply_markup=profile_menu(storage.get_or_create_chat(message.chat.id)))
+        elif action in {"settings", "tags"}:
             chat = storage.get_or_create_chat(message.chat.id)
             await message.answer(render_settings(chat), parse_mode="HTML", reply_markup=settings_menu(chat))
         elif action == "help":
-            await message.answer(HELP_TEXT, reply_markup=nav_menu())
+            await cmd_help(message)
         elif action == "terms":
             await message.answer(TERMS, reply_markup=nav_menu())
+        elif action == "inline":
+            await cmd_inline(message)
         elif action == "chatmatches":
-            rows = storage.get_chat_matches(message.chat.id, limit=10)
-            text = "📚 <b>История матчей чата</b>\n" + "\n".join(
-                f"• <code>{r['match_id']}</code> · {time.strftime('%d.%m %H:%M', time.localtime(r['start_time']))} · {r.get('players') or 'игрок'}"
-                for r in rows
-            ) if rows else "📚 История матчей чата пока пуста."
-            await message.answer(text, parse_mode="HTML", reply_markup=nav_menu())
+            await cmd_chatmatches(message, storage)
         elif action == "list":
-            await message.answer(
-                await _roster_text(storage, message.chat.id), parse_mode="HTML", reply_markup=list_actions()
-            )
+            await cmd_list(message, storage)
         elif action == "stats":
             await do_stats(message, storage, od, stratz)
         elif action == "today":
@@ -1656,91 +1903,40 @@ async def on_callback(query: CallbackQuery, storage: Storage, od: OpenDota, stra
         elif action == "add":
             await _prompt_add(message)
         elif action == "me":
-            if await _has_players(message, storage):
-                kick = [[InlineKeyboardButton(text="🚫 Отвязать меня", callback_data="pp:meoff:0")]]
-                await message.answer(
-                    "🙋 Кто вы из игроков? Привяжу ваш Telegram к нему — тогда тег участника покажет ваш MMR.",
-                    reply_markup=players_picker(storage.list_players(message.chat.id), "me", extra=kick),
-                )
-        elif action == "tags":
-            chat = storage.get_or_create_chat(message.chat.id)
-            await message.answer(render_settings(chat), parse_mode="HTML", reply_markup=settings_menu(chat))
+            if message.chat.type == "private":
+                await message.answer("Откройте /me в группе.", reply_markup=nav_menu())
+            else:
+                await _choose_me(message, storage, query.from_user.id)
         elif action in PICK_PROMPTS:
             if await _has_players(message, storage):
                 await _ask_player(message, storage, action, PICK_PROMPTS[action], _presser(query))
         return
 
+    if kind == "pp" and len(args) == 3 and args[0] == "rmyes":
+        expected_id = cmd.callback_number(args[2])
+        if expected_id:
+            await _on_player(query, message, storage, od, *args[:2], stratz, expected_id)
+        return
     if kind == "pp" and len(args) == 2:
-        pick, account = args
-        if pick == "matches":
-            await do_match_list(message, storage, account, 0)
-        elif pick == "heroes":
-            await do_player_heroes(message, storage, od, account, "all", stratz)
-        elif pick == "roles":
-            await do_roles(message, storage, od, account, "all", stratz)
-        elif pick == "player":
-            await do_player_card(message, storage, od, account, stratz)
-        elif pick == "steam":
-            await do_steam(message, storage, od, account)
-        elif pick == "remove":
-            player = storage.get_player(message.chat.id, account)
-            if player is None:
-                await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
-            else:
-                await _confirm_remove(message, player)
-        elif pick in {"me", "meoff"}:
-            if message.chat.type == "private":
-                await message.answer("🙋 Работает в группе.", reply_markup=nav_menu())
-            elif pick == "meoff":
-                await _unlink_me(message, storage, query.bot, query.from_user)
-            else:
-                player = storage.get_player(message.chat.id, account)
-                if player is None:
-                    await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
-                else:
-                    await _link_me(message, storage, query.bot, query.from_user, player)
-        elif pick == "match":
-            player = None if account == "last" else storage.get_player(message.chat.id, account)
-            await do_match(message, storage, od, player.display_name if player else None, None, stratz)
-        elif pick == "rmyes":
-            player = storage.get_player(message.chat.id, account)
-            if player is None:
-                await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
-            elif await _may_remove(
-                message, storage, player, getattr(query, "from_user", None), getattr(query, "bot", None)
-            ):
-                storage.remove_player(message.chat.id, str(player.account_id))
-                actor = getattr(query, "from_user", None)
-                storage.record_action("player.removed", chat_id=message.chat.id,
-                                      actor_user_id=getattr(actor, "id", None), actor_name=getattr(actor, "full_name", None),
-                                      target_type="player", target_id=str(player.account_id),
-                                      metadata={"name": player.display_name})
-                await message.answer(f"🗑️ {player.display_name} удалён.", reply_markup=nav_menu())
-        elif pick == "setmmr":
-            player = storage.get_player(message.chat.id, account)
-            if player is None:
-                await message.answer(NOT_FOUND_TEXT, reply_markup=nav_menu())
-            else:
-                await _prompt_setmmr(message, player)
+        await _on_player(query, message, storage, od, *args, stratz)
         return
 
-    if kind == "mu" and len(args) == 2:
-        account, period = args
-        if period in {"day", "week", "month", "all"}:
-            await do_matchups(message, storage, od, None if account == "0" else account, period, stratz, edit=True)
-        return
-
-    if kind in {"hp", "rp"} and len(args) == 2:
-        account, period = args
+    if kind in {"hp", "rp", "mu"} and len(args) == 2:
+        key, period = args
         if period not in {"day", "week", "month", "all"}:
             return
-        action = do_player_heroes if kind == "hp" else do_roles
-        await action(message, storage, od, account, period, stratz, edit=True)
+        player = _callback_player(storage, message.chat.id, key)
+        if not player and not (kind == "mu" and key == "0"):
+            await message.answer(NOT_FOUND_TEXT, reply_markup=missing_player_menu())
+            return
+        action = {"hp": do_player_heroes, "rp": do_roles, "mu": do_matchups}[kind]
+        await action(message, storage, od, player.display_name if player else None, period, stratz, edit=True)
 
 
 # --- разделы в своих модулях ------------------------------------------------
 # Подключаются к этому роутеру: на них действуют те же middleware (удаление сообщения с командой, автопривязка).
 from mmrbot import gather, inline  # noqa: E402
 
+router.include_router(doubles.router)
 router.include_router(gather.router)
 router.include_router(inline.router)

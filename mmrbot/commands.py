@@ -228,3 +228,11 @@ def parse_on_off(args: str) -> bool:
     if token in {"off", "выкл", "выключить", "0"}:
         return False
     raise ValueError("Формат: /tags on или /tags off")
+
+
+def callback_number(raw: str, *, maximum: int = (1 << 63) - 1, minimum: int = 1) -> Optional[int]:
+    """Число из кнопки: без знаков, Unicode-цифр и переполнения INTEGER в SQLite."""
+    if len(raw) > 19 or not raw.isascii() or not raw.isdigit():
+        return None
+    value = int(raw)
+    return value if minimum <= value <= maximum else None

@@ -7,12 +7,13 @@ from __future__ import annotations
 import html
 from typing import Optional
 
-from mmrbot.cards import ACCENT, GOLD, MUTED, WIN, clean, delta_color, signed
+from mmrbot.cards import ACCENT, GOLD, MUTED, WIN, clean, delta_color, finite, signed
 from mmrbot.formatting import (
     PERIOD_LABELS, POSITION_NAMES, PULSE_RECORDS, best_game_stats, daily_record_picks, fmt_local,
     fmt_window, local_time, plural_games, plural_heroes, plural_wins,
 )
 from mmrbot.heroes import hero_name
+from mmrbot.items import with_slots
 
 
 def _esc(text) -> str:
@@ -586,7 +587,7 @@ def compare_rows(comparison: dict, summaries: list) -> list[dict]:
         gpm = f"{s.avg_gpm_window:.0f}" if s.avg_gpm_window is not None else None
         rows.append({
             "name": s.display_name, "avatar": s.avatar, "rank_tier": s.rank_tier, "rank_text": s.rank, "power": power,
-            "index_text": f"{power * 100:.0f}" if power is not None else None,
+            "index_text": f"{power * 100:.0f}" if power is not None else None, "power_rank": info.get("power_rank"),
             "cells": [{"value": value, "rank": ranks.get(key)} for key, value in
                       (("perf", perf), ("winrate", winrate), ("kda", kda), ("gpm", gpm))],
         })
@@ -788,6 +789,19 @@ def lookup_caption(card: dict) -> str:
 
 # --- матчи игрока страницей ------------------------------------------------------------------------
 
+def _history_number(value):
+    return value if finite(value) is not None and 0 <= value < 10**9 else None
+
+
+def _history_date(start, tz: str):
+    if finite(start) is None or start <= 0:
+        return None
+    try:
+        return fmt_local(start, tz, "%d.%m %H:%M")
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def match_list_rows(matches: list, offset: int, step: int, tz: str = "UTC", show_delta: bool = True,
                     current: Optional[int] = None, builds: Optional[dict] = None) -> list[dict]:
     """Матчи страницы (новые сверху) → строки картинки списка; номер строки (с 1) — подпись кнопки, которая его открывает.
@@ -799,26 +813,35 @@ def match_list_rows(matches: list, offset: int, step: int, tz: str = "UTC", show
     rows = []
     for i, m in enumerate(matches, start=1):
         extra = []
-        if m.get("position"):
+        if type(m.get("position")) is int and 1 <= m["position"] <= 5:
             extra.append(f"P{m['position']}")
-        if m.get("gpm"):
-            extra.append(f"{round(m['gpm'])} GPM")
-        if m.get("last_hits") is not None:
-            extra.append(f"{m['last_hits']} крипов")
+        gpm, creeps, seconds = (_history_number(m.get(key)) for key in ("gpm", "last_hits", "duration"))
+        if gpm is not None:
+            extra.append(f"{round(gpm)} GPM")
+        if creeps is not None:
+            extra.append(f"{round(creeps)} крипов")
+        slot, result = m.get("player_slot"), m.get("radiant_win")
+        known = type(slot) is int and 0 <= slot < 256 and type(result) in (bool, int) and result in (0, 1)
         rows.append({
             "n": i, "hero_id": m.get("hero_id"), "name": hero_name(m.get("hero_id")),
-            "won": is_win(m["player_slot"], m["radiant_win"]), "kills": m.get("kills") or 0,
-            "deaths": m.get("deaths") or 0, "assists": m.get("assists") or 0,
-            "delta": match_mmr_delta(m, step) if show_delta else None, "double_down": bool(m.get("double_down")),
-            "minutes": round(m["duration"] / 60) if m.get("duration") else None,
-            "when": fmt_local(m["start_time"], tz, "%d.%m %H:%M") if m.get("start_time") else None,
+            "won": is_win(slot, result) if known else None,
+            **{key: _history_number(m.get(key)) for key in ("kills", "deaths", "assists")},
+            "delta": match_mmr_delta(m, step) if show_delta and known else None, "double_down": bool(m.get("double_down")),
+            "minutes": round(seconds / 60) if seconds is not None else None,
+            "when": _history_date(m.get("start_time"), tz),
             "extra": " · ".join(extra) or None, "current": current == i, "level": m.get("level"),
             "plus_xp": m.get("plus_xp"),
         })
-        build = (builds or {}).get(m.get("match_id")) or {}
-        items = [i for i in build.get("items") or [] if isinstance(i, int) and not isinstance(i, bool) and i]
-        if items:
-            rows[-1].update(items=items, neutral_item=build.get("neutral_item"))
+        build = with_slots((builds or {}).get(m.get("match_id")) or {})
+        # Пустота в середине билда — позиция, а не повод сдвигать следующие предметы влево.
+        items = [v if type(v) is int and v > 0 else None for v in (build.get("items") or [])[:6]]
+        while items and items[-1] is None:
+            items.pop()
+        neutral = build.get("neutral_item")
+        if type(neutral) is not int or neutral <= 0:
+            neutral = None
+        if items or neutral:
+            rows[-1].update(items=items, neutral_item=neutral)
     return rows
 
 
@@ -829,8 +852,9 @@ def match_list_text(name: str, rows: list, offset: int, total: int) -> str:
     lines = [f"📜 <b>Матчи: {_esc(name)}</b> · {offset + 1}–{offset + len(rows)} из {total}",
              "Нажмите номер матча — покажу его картинкой."]
     for r in rows:
-        mark = "🏆" if r["won"] else "💀"
+        mark = "·" if r["won"] is None else "🏆" if r["won"] else "💀"
+        kda = "/".join(str(r[k]) if r[k] is not None else "—" for k in ("kills", "deaths", "assists"))
         delta = f" · {signed(r['delta'])}" + (" ×2" if r["double_down"] else "") if r.get("delta") is not None else ""
-        lines.append(f"{r['n']}. {mark} {html.escape(r['name'])} {r['kills']}/{r['deaths']}/{r['assists']}{delta}"
+        lines.append(f"{r['n']}. {mark} {html.escape(r['name'])} {kda}{delta}"
                      + (f" · {r['when']}" if r.get("when") else ""))
     return "\n".join(lines)

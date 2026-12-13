@@ -38,8 +38,8 @@ def auto_link_user(storage, chat_id: int, user):
     ) if n}
     for player in players:
         if player.tg_user_id is None and player.display_name.strip().lower() in names:
-            storage.link_user(chat_id, player.id, user.id)
-            return player
+            if storage.link_user(chat_id, player.id, user.id, replace=False, automatic=True):
+                return player
     return None
 
 
@@ -49,8 +49,7 @@ def link_adder(storage, chat_id: int, player, user) -> bool:
         return False
     if any(p.tg_user_id == user.id for p in storage.list_players(chat_id)):
         return False
-    storage.link_user(chat_id, player.id, user.id)
-    return True
+    return storage.link_user(chat_id, player.id, user.id, replace=False, automatic=True)
 
 
 REFUSAL_RETRY_SEC = 86_400  # сек: участника, которому Telegram отказал в теге, снова пробуем не раньше

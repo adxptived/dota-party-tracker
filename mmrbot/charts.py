@@ -21,7 +21,6 @@ CARD_EDGE = "#202c3a"  # тёмная тема Telegram
 WIN, LOSS = "#3ddc84", "#ff5c5c"  # исход игры (статус) — не используются как цвет игрока
 MAX_POINTS = 300  # длиннее — прореживаем (история в тысячи игр рисовалась бы долго и выглядела кашей)
 DOTS_LIMIT = 60  # отдельные точки-игры рисуем, пока их на графике не больше (иначе каша)
-NAME_LIMIT = 18  # длиннее — обрезаем в таблице
 FONTS = ("Inter", "Segoe UI", "Roboto", "Noto Sans", "DejaVu Sans")
 WIDTH_PX = 1280
 
@@ -38,35 +37,62 @@ def series_stats(points: list[tuple[int, int]]) -> tuple[int, int, int]:
     for _, value in points:
         wins += 1 if value > prev else 0
         prev = value
-    return len(points), wins, points[-1][1]
+    return len(points), wins, prev
 
 
-def _spread_labels(ys: list[float], min_gap: float) -> list[float]:
-    """Раздвигает подписи итогов, чтобы они не наезжали друг на друга (порядок по y сохраняется)."""
-    order = sorted(range(len(ys)), key=lambda i: ys[i])
+def _spread_labels(ys: list[float], min_gap: float, lower: float | None = None,
+                   upper: float | None = None) -> list[float]:
+    """Сохраняем порядок подписей, оставляя между ними зазор даже у краёв графика.
+
+    Соседние подписи собираем в группы только там, где они пересекаются. Далёкая от
+    остальных точка не сдвигается вместе с группой. Координаты могут быть в пикселях.
+    """
+    if not ys:
+        return []
+    if lower is not None and upper is not None and len(ys) > 1:
+        min_gap = min(min_gap, (upper - lower) / (len(ys) - 1))
+    order = sorted(range(len(ys)), key=ys.__getitem__)
+    # После вычитания обязательного зазора нужны просто неубывающие смещения.
+    blocks: list[tuple[float, int]] = []
+    for pos, i in enumerate(order):
+        value, count = ys[i] - pos * min_gap, 1
+        while blocks and blocks[-1][0] > value:
+            prev, size = blocks.pop()
+            value = (prev * size + value * count) / (size + count)
+            count += size
+        blocks.append((value, count))
     placed = list(ys)
-    for prev, cur in zip(order, order[1:]):
-        if placed[cur] - placed[prev] < min_gap:
-            placed[cur] = placed[prev] + min_gap
-    shift = (sum(placed) - sum(ys)) / len(ys)  # возвращаем облако подписей к центру исходных значений
-    return [y - shift for y in placed]
+    pos = 0
+    for offset, count in blocks:
+        if lower is not None:
+            offset = max(offset, lower)
+        if upper is not None:
+            offset = min(offset, upper - (len(ys) - 1) * min_gap)
+        for _ in range(count):
+            placed[order[pos]] = offset + pos * min_gap
+            pos += 1
+    return placed
 
 
 def _thin(points: list[tuple[int, int]], limit: int = MAX_POINTS) -> list[tuple[int, int]]:
-    """Равномерно прореживает серию, сохраняя первую и последнюю точки."""
+    """Укладываемся в лимит, сохраняя концы, пики и порядок матчей с одним временем."""
     if len(points) <= limit:
         return points
-    buckets = limit // 3
-    stride = len(points) / buckets
-    picked: list[tuple[int, int]] = []
-    for i in range(buckets):  # в каждой корзине оставляем минимум, максимум и последнюю точку — пики не теряются
-        chunk = points[int(i * stride):int((i + 1) * stride)] or [points[-1]]
-        keep = {min(chunk, key=lambda p: p[1]), max(chunk, key=lambda p: p[1]), chunk[-1]}
-        if i == 0:
-            keep.add(chunk[0])  # начало серии сохраняем
-        picked.extend(sorted(keep, key=lambda p: p[0]))
-    if picked[-1] != points[-1]:
-        picked.append(points[-1])
+    if limit < 2:
+        return points[-1:] if limit == 1 else []
+    if limit <= 3:
+        return [points[0], points[-1]]
+    # Индексы, а не множество пар: матчи с одним временем не меняются местами.
+    buckets = (limit - 2) // 2
+    picked = [points[0]]
+    for i in range(buckets):
+        start = 1 + (len(points) - 2) * i // buckets
+        end = 1 + (len(points) - 2) * (i + 1) // buckets
+        indices = range(start, end)
+        low = min(indices, key=lambda j: points[j][1])
+        high = max(indices, key=lambda j: points[j][1])
+        picked.extend(points[j] for j in sorted({low, high}))
+    picked.append(points[-1])
     return picked
 
 
@@ -77,15 +103,13 @@ def color_slots(names: list[str], order: Optional[list[str]] = None) -> dict[str
     добавления), поэтому при смене периода или лидера игроки не перекрашиваются. Имён вне `order`
     (или без него) — по алфавиту после остальных.
     """
-    known = [name for name in (order or []) if name in names]
-    rest = sorted(name for name in names if name not in known)
-    base = list(order) if order else []
-    slots: dict[str, int] = {}
-    for name in known:
-        slots[name] = base.index(name)
-    for offset, name in enumerate(rest):
-        slots[name] = len(base) + offset
-    return slots
+    base = list(order or [])
+    positions = {}
+    for i, name in enumerate(base):
+        positions.setdefault(name, i)
+    for i, name in enumerate(sorted(set(names) - positions.keys()), len(base)):
+        positions[name] = i
+    return {name: positions[name] for name in names}
 
 
 def _ink_on(color: str) -> str:
@@ -122,10 +146,15 @@ def _font_family() -> tuple[str, ...]:
             pass
     # Medium matplotlib заносит отдельным семейством «Inter Medium» — тогда в «Inter» остаётся только Bold, и весь
     # обычный текст графика выходил жирным. Переносим его в «Inter»: обычный вес (400) — это и есть наш Medium, без предупреждений в лог.
-    font_manager.fontManager.ttflist = [
-        dataclasses.replace(font, name="Inter", weight=400) if font.name == "Inter Medium" else font
-        for font in font_manager.fontManager.ttflist
-    ]
+    # Системный Inter может иметь тот же вес. Отдаём приоритет именно встроенной паре.
+    bundled, other = [], []
+    for face in font_manager.fontManager.ttflist:
+        if os.path.dirname(str(face.fname)) == fonts_dir:
+            weight = 400 if os.path.basename(str(face.fname)) == "Inter-Medium.otf" else 700
+            bundled.append(dataclasses.replace(face, name="Inter", weight=weight))
+        else:
+            other.append(face)
+    font_manager.fontManager.ttflist = bundled + other
     font_manager.fontManager._findfont_cached.cache_clear()
     installed = {font.name for font in font_manager.fontManager.ttflist}
     first = next((name for name in FONTS if name in installed), "DejaVu Sans")
@@ -179,6 +208,15 @@ def render_mmr_chart(
     from matplotlib.path import Path
     from matplotlib.ticker import FuncFormatter, MaxNLocator
 
+    from mmrbot import cards
+
+    # Игрок мог остаться в составе без единого матча в выбранном периоде.
+    slots = color_slots(list(series), order)
+    series = {name: points for name, points in series.items() if points}
+    if not series:
+        canvas = cards.Canvas(320)
+        y = cards.header(canvas.img, canvas.draw, title)
+        return canvas.png(cards.empty_panel(canvas.img, canvas.draw, y, "За этот период игр нет"))
     tz = zone(tz_name)
     family = list(_font_family())
 
@@ -195,7 +233,6 @@ def render_mmr_chart(
     ordered = sorted(series.items(), key=lambda kv: kv[1][-1][1], reverse=True)
     n = len(ordered)
     solo = n == 1
-    slots = color_slots([name for name, _ in ordered], order)
 
     def color_of(name: str) -> str:
         return PALETTE[slots[name] % len(PALETTE)]
@@ -231,9 +268,23 @@ def render_mmr_chart(
     back.imshow(gradient, extent=(0, W, 0, H), aspect="auto", zorder=-10, origin="upper",
                 cmap=LinearSegmentedColormap.from_list("bg", ["#121a27", BG]))
 
-    def text(x, y, value, **kwargs):
+    def text(x, y, value, max_width=None, **kwargs):
         kwargs.setdefault("va", "center")
-        return back.text(x, y, value, fontfamily=family, **kwargs)
+        label = back.text(x, y, value, fontfamily=family, parse_math=False, **kwargs)
+        if max_width is not None:
+            # Ники и числа разной ширины: измеряем тем же шрифтом Agg, а не числом символов.
+            renderer = fig.canvas.get_renderer()
+            props = label.get_fontproperties()
+
+            def measure(s):
+                return renderer.get_text_width_height_descent(s, props, ismath=False)[0]
+
+            if measure(value) > max_width:
+                size = label.get_fontsize()
+                label.set_fontsize(max(min(size, 9.5), size * max_width / measure(value)))
+                props = label.get_fontproperties()
+                label.set_text(cards._ellipsize(value, measure, max_width))
+        return label
 
     def card(x0, y0, x1, y1):
         back.add_patch(FancyBboxPatch(
@@ -319,21 +370,32 @@ def render_mmr_chart(
         fmt.zero_formats = ["", "%Y", "%d.%m", "%d.%m", "%H:%M", "%H:%M"]
         fmt.offset_formats = [""] * 6  # без подписи «2026-Oct» справа внизу
         ax.xaxis.set_major_formatter(fmt)
-        if since_ts is not None and until_ts is not None:  # ось — выбранный период целиком
-            ax.set_xlim(to_x(since_ts), to_x(until_ts + (until_ts - since_ts) // 40))
+        start = min(x_min, to_x(since_ts)) if since_ts is not None else x_min
+        end = max(x_max, to_x(until_ts)) if until_ts is not None else x_max
+        span = end - start
+        if not span:  # один момент времени: не растягиваем секунду на всю шкалу
+            ax.set_xlim(start - 1 / 48, end + 1 / 48)
+            ax.set_xticks([start])
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=tz))
         else:
-            span = max(x_max - x_min, 1e-3)
-            ax.set_xlim(x_min - span * 0.02, x_max + span * 0.04)
+            ax.set_xlim(start - span * (0 if since_ts is not None else 0.02),
+                        end + span * (0.025 if until_ts is not None else 0.04))
+            if span * 86400 < 180:
+                ax.set_xticks([start, end])
+                ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S", tz=tz))
         if until_ts is not None:  # после последней игры значение держится до «сейчас»
             for x_end, y_end, _, color in ends:
-                if to_x(until_ts) - x_end > (to_x(until_ts) - to_x(since_ts or until_ts)) * 0.04:  # короткий хвост — мусор
+                if to_x(until_ts) - x_end > span * 0.04:  # короткий хвост — мусор
                     # пунктир — до правого края оси: там его подхватывает выноска к подписи-«таблетке»
                     ax.hlines(y_end, x_end, ax.get_xlim()[1], color=color, linewidth=1.2, linestyles=":",
                               alpha=0.7, zorder=3)
     ax.set_ylim(y_lo, y_hi)
 
     # --- значения-«таблетки» справа от линий; сдвинутую подпись связываем с её линией выноской ---
-    label_ys = _spread_labels([e[1] for e in ends], (y_hi - y_lo) * 0.085)
+    margin_y = (y_hi - y_lo) * 0.01
+    label_ys = _spread_labels([e[1] for e in ends], (y_hi - y_lo) * 0.085, y_lo + margin_y, y_hi - margin_y)
+    # Все 16 итогов остаются в поле графика, даже когда они совпали.
+    label_size = 10.5 if n <= 13 else 9.0
     for (_, y_end, total, color), y_label in zip(ends, label_ys):
         if abs(y_label - y_end) > (y_hi - y_lo) * 0.03:  # чуть сдвинутой подписи выноска не нужна — только штрих-заусенец
             ax.annotate("", (1.0, y_end), xycoords=("axes fraction", "data"), xytext=(1.012, y_label),
@@ -341,7 +403,7 @@ def render_mmr_chart(
                         arrowprops={"arrowstyle": "-", "color": color, "linewidth": 1, "alpha": 0.8})
         ax.annotate(
             _signed(total), (1.0, y_label), xycoords=("axes fraction", "data"), xytext=(9, 0),
-            textcoords="offset points", va="center", ha="left", color=_ink_on(color), fontsize=10.5,
+            textcoords="offset points", va="center", ha="left", color=_ink_on(color), fontsize=label_size,
             fontweight="bold", zorder=8, annotation_clip=False, fontfamily=family,
             bbox={"boxstyle": "round,pad=0.3,rounding_size=0.5", "facecolor": color, "edgecolor": "none"},
         )
@@ -357,18 +419,23 @@ def render_mmr_chart(
         spine.set_visible(False)
 
     # --- шапка: заголовок слева, главный итог справа ---
-    text(margin + 0.1, H - 0.42, title, color=FG, fontsize=17, fontweight="bold", ha="left")
+    text(margin + 0.1, H - 0.42, cards.clean(title), color=FG, fontsize=17, fontweight="bold", ha="left",
+         max_width=(W - 2 * margin - 1.45) * dpi)
     if since_ts is not None and until_ts is not None:
         sub = f"{to_dt(since_ts):%d.%m.%Y} — {to_dt(until_ts):%d.%m.%Y}"
     else:
         sub = "по порядку игр" if by_games else "все игры"
-    text(margin + 0.1, H - 0.78, sub, color=MUTED, fontsize=10.5, ha="left")
+    sub_label = text(margin + 0.1, H - 0.78, sub, color=MUTED, fontsize=10.5, ha="left")
     lead_name, lead_pts = ordered[0]
     lead_total = series_stats(lead_pts)[2]
     text(W - margin - 0.1, H - 0.36, "ИТОГ" if solo else "ЛИДЕР", color=MUTED, fontsize=8.5, fontweight="bold",
          ha="right")
-    lead_label = lead_name if len(lead_name) <= 14 else lead_name[:13] + "…"
-    lead = text(W - margin - 0.1, H - 0.74, f"{lead_label}  {_signed(lead_total)}", color=FG, fontsize=14,
+    # Подпись лидера не перекрывает период, а при длинном имени сохраняет итог целиком.
+    lead_width = (W - margin - 0.55) * dpi - sub_label.get_window_extent(fig.canvas.get_renderer()).x1
+    lead_suffix = "  " + _signed(lead_total)
+    lead_label = cards._fit(cards.clean(lead_name) or "Игрок", 32, True,
+                            lead_width - cards.text_width(lead_suffix, 32, True, False), track=False)
+    lead = text(W - margin - 0.1, H - 0.74, lead_label + lead_suffix, color=FG, fontsize=14,
                 fontweight="bold", ha="right")
     lead_box = lead.get_window_extent(fig.canvas.get_renderer())
     swatch(lead_box.x0 / dpi - 0.25, H - 0.74, color_of(lead_name))  # кто это — показывает цветная метка, не цвет текста
@@ -386,15 +453,16 @@ def render_mmr_chart(
         if i:
             back.plot([margin + 0.2, W - margin - 0.2], [y + row_h / 2] * 2, color=GRID, linewidth=0.8, zorder=2)
         swatch(margin + 0.2, y, color)
-        shown_name = name if len(name) <= NAME_LIMIT else name[:NAME_LIMIT - 1] + "…"
-        text(margin + 0.47, y, shown_name, color=FG, fontsize=11.5, fontweight="bold", ha="left", zorder=3)
         # Знак и стрелка дублируют цвет: итог читается и без различения красного с зелёным.
         arrow, tone = ("▲", WIN) if total > 0 else ("▼", LOSS) if total < 0 else ("", MUTED)
         value = text(col_total, y, _signed(total), color=FG, fontsize=12, fontweight="bold", ha="right", zorder=3)
+        value_box = value.get_window_extent(fig.canvas.get_renderer())
         if arrow:
-            value_box = value.get_window_extent(fig.canvas.get_renderer())
             text(value_box.x0 / dpi - 0.07, y, arrow, color=tone, fontsize=7.5, ha="right", zorder=3)
-        text(col_games, y, f"{games} · {wins}–{games - wins}", color=FG, fontsize=10.5, ha="right", zorder=3)
+        text(margin + 0.47, y, cards.clean(name) or "Игрок", color=FG, fontsize=11.5, fontweight="bold",
+             ha="left", zorder=3, max_width=value_box.x0 - (margin + 0.75) * dpi)
+        text(col_games, y, f"{games} · {wins}–{games - wins}", color=FG, fontsize=10.5, ha="right", zorder=3,
+             max_width=(col_games - col_total - 0.11) * dpi)
         rate = wins / games
         text(col_wr, y, f"{rate * 100:.0f}%", color=FG, fontsize=10.5, ha="right", zorder=3)
         bx0, bx1 = bar

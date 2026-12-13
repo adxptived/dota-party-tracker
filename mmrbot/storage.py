@@ -18,7 +18,7 @@ import time
 from bisect import bisect_left
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from mmrbot.migrations import LATEST_VERSION, PLUS_ESTIMATE_SQL, migrate
 
@@ -111,6 +111,75 @@ class Gather:
     closed: bool = False
 
 
+def _purchase_time(value) -> bool:
+    return type(value) in (int, float) and -(1 << 31) < value < (1 << 31)
+
+
+def _valid_build(data) -> bool:
+    """Из SQLite читаем только компактный формат билда, не произвольный JSON."""
+    if not isinstance(data, dict) or not data.get("items"):
+        return False
+    for prefix in ("", "bear_"):
+        ids = data.get(prefix + "items", [])
+        if not isinstance(ids, (tuple, list)) or len(ids) > 6 or any(type(i) is not int or i <= 0 for i in ids):
+            return False
+        times = data.get(prefix + "item_times")
+        if times is not None and (not isinstance(times, (tuple, list)) or len(times) > len(ids)
+                                  or any(t is not None and not _purchase_time(t) for t in times)):
+            return False
+        slots = data.get(prefix + "item_slots")
+        if slots is not None and (not isinstance(slots, (tuple, list)) or len(slots) != len(ids)
+                                  or any(type(i) is not int or not 0 <= i < 6 for i in slots)
+                                  or len(set(slots)) != len(slots)):
+            return False
+        neutral = data.get("bear_neutral" if prefix else "neutral_item")
+        if neutral is not None and type(neutral) is not int:
+            return False
+    if data.get("talents") is not None and not isinstance(data["talents"], (tuple, list)):
+        return False
+    return all(data.get(k) is None or _purchase_time(data[k]) for k in ("shard_time", "scepter_time"))
+
+
+def _decode_build(raw: str) -> Optional[dict]:
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return data if _valid_build(data) else None
+
+
+def fill_build_gaps(row: dict, source: dict) -> None:
+    """Дозаполнить пропуски из другого источника, не приписывая предметам чужие тайминги.
+
+    Сравниваем порядок предметов отдельно для героя и медведя. Нулевая секунда — известное время.
+    """
+    for prefix in ("", "bear_"):
+        items, times, slots = (prefix + part for part in ("items", "item_times", "item_slots"))
+        ids = source.get(items)
+        if not ids:
+            continue
+        if not row.get(items):
+            for key in (items, times, slots):
+                if source.get(key) is not None:
+                    row[key] = list(source[key])
+            continue
+        if row[items] != ids:
+            continue
+        if not row.get(slots) and source.get(slots):
+            row[slots] = list(source[slots])
+        old = source.get(times) or []
+        if old:
+            have = row.get(times) or []
+            row[times] = [have[i] if i < len(have) and have[i] is not None else old[i] if i < len(old) else None
+                          for i in range(len(ids))]
+    for key in ("neutral_item", "bear_neutral", "shard_time", "scepter_time"):
+        if row.get(key) is None and source.get(key) is not None:
+            row[key] = source[key]
+    for key in ("shard", "scepter", "talents"):
+        if not row.get(key) and source.get(key) is not None:
+            row[key] = source[key]
+
+
 class _Connection(sqlite3.Connection):
     """`with conn:` дополнительно закрывает соединение (стандартное только коммитит) — без утечек дескрипторов."""
 
@@ -121,14 +190,26 @@ class _Connection(sqlite3.Connection):
             self.close()
 
 
+class _History(NamedTuple):
+    version: int
+    rows: list[dict]  # старые → новые
+    starts: list[int]
+    ranked: list[dict]  # новые → старые; ссылки на те же строки для пагинации
+
+
 class Storage:
     MATCH_CACHE_ROWS = 30_000  # строк матчей в памяти суммарно (≈ 60–70 МБ): хватает пати на 16 игроков по ~1800 игр
 
     def __init__(
         self, db_path: str, default_digest_hour: int = DEFAULT_DIGEST_HOUR,
         default_mmr_step: int = DEFAULT_MMR_STEP, default_tz: str = DEFAULT_TZ,
-        max_players: int = DEFAULT_MAX_PLAYERS,
+        max_players: int = DEFAULT_MAX_PLAYERS, *, allowed_chats=frozenset(),
     ):
+        # Не меняем active при правке конфигурации: после возврата чата в список его история на месте.
+        # Параметры передаются в SQL отдельно, сам фрагмент содержит только знаки подстановки.
+        self._scope_ids = tuple(sorted(set(allowed_chats)))
+        slots = ", ".join("?" for _ in self._scope_ids)
+        self._scope = f" AND c.chat_id IN ({slots})" if slots else ""
         self.db_path = db_path
         self.max_players = max_players  # предел игроков на чат (MAX_PLAYERS): каждый тратит общий лимит OpenDota
         # Значения для новых чатов (из .env: DEFAULT_DIGEST_HOUR / DEFAULT_MMR_STEP / DEFAULT_TZ).
@@ -136,7 +217,7 @@ class Storage:
         self.default_mmr_step = default_mmr_step
         self.default_tz = default_tz
         # B3: история матчей аккаунта в памяти по «версии данных» accounts.data_ver (её двигают триггеры на matches).
-        self._matches_cache: OrderedDict = OrderedDict()
+        self._matches_cache: OrderedDict[int, _History] = OrderedDict()
         self._matches_cache_lock = threading.Lock()
         migrate(db_path)  # схема: нумерованные миграции (mmrbot/migrations.py)
 
@@ -189,7 +270,7 @@ class Storage:
             row = conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
             if row is None:
                 conn.execute(
-                    "INSERT INTO chats (chat_id, digest_hour, mmr_step, tz) VALUES (?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO chats (chat_id, digest_hour, mmr_step, tz) VALUES (?, ?, ?, ?)",
                     (chat_id, self.default_digest_hour, self.default_mmr_step, self.default_tz),
                 )
                 row = conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
@@ -249,6 +330,7 @@ class Storage:
         if old_chat_id == new_chat_id:
             return False
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM chats WHERE chat_id = ?", (old_chat_id,)).fetchone() is None:
                 return False
             clash = conn.execute(
@@ -282,19 +364,40 @@ class Storage:
         with self._conn() as conn:
             conn.execute("UPDATE chats SET tag_mmr = ? WHERE chat_id = ?", (1 if enabled else 0, chat_id))
 
-    def link_user(self, chat_id: int, player_id: int, user_id: int) -> None:
-        """Привязать Telegram-аккаунт к игроку: в чате аккаунт — один игрок, у игрока — один аккаунт."""
+    def link_user(self, chat_id: int, player_id: int, user_id: int, *, replace: bool = True,
+                  automatic: bool = False) -> bool:
+        """У одного пользователя один профиль в чате. Для /me и автопривязки нельзя занимать чужой.
+
+        replace=True оставлен для совместимости с прямым административным переназначением.
+        Проверка и запись выполняются в одной транзакции: при отказе старая связь не сбрасывается.
+        """
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            target = conn.execute(
+                "SELECT tg_user_id FROM players WHERE chat_id = ? AND id = ?", (chat_id, player_id)
+            ).fetchone()
+            if target is None or ((automatic or not replace) and target["tg_user_id"] not in (None, user_id)):
+                return False
+            if automatic and conn.execute(
+                "SELECT 1 FROM players WHERE chat_id = ? AND tg_user_id = ?", (chat_id, user_id)
+            ).fetchone():
+                return False
+            if target["tg_user_id"] == user_id:
+                return True
             conn.execute(
-                "UPDATE players SET tg_user_id = NULL, last_tag = NULL "
-                "WHERE chat_id = ? AND (tg_user_id = ? OR id = ?)",
-                (chat_id, user_id, player_id),
+                "UPDATE players SET tg_user_id = NULL, last_tag = NULL WHERE chat_id = ? AND tg_user_id = ?",
+                (chat_id, user_id),
             )
-            conn.execute("UPDATE players SET tg_user_id = ? WHERE id = ?", (user_id, player_id))
+            conn.execute(
+                "UPDATE players SET tg_user_id = ?, last_tag = NULL WHERE chat_id = ? AND id = ?",
+                (user_id, chat_id, player_id),
+            )
+            return True
 
     def unlink_user(self, chat_id: int, user_id: int) -> Optional[Player]:
         """Отвязать аккаунт; вернуть игрока, к которому он был привязан (None — привязки не было)."""
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 f"{self._PLAYER_SELECT} WHERE p.chat_id = ? AND p.tg_user_id = ?", (chat_id, user_id)
             ).fetchone()
@@ -356,9 +459,9 @@ class Storage:
 
     def list_chats(self, include_inactive: bool = False) -> list[Chat]:
         """Чаты, где бот работает. Чаты, откуда его убрали, — только с include_inactive=True."""
-        query = "SELECT * FROM chats" if include_inactive else "SELECT * FROM chats WHERE active = 1"
+        query = "SELECT * FROM chats c WHERE " + ("1" if include_inactive else "c.active = 1")
         with self._conn() as conn:
-            rows = conn.execute(query).fetchall()
+            rows = conn.execute(query + self._scope, self._scope_ids).fetchall()
         return [self._chat_from_row(r) for r in rows]
 
     def count_players(self, chat_id: int) -> int:
@@ -401,7 +504,8 @@ class Storage:
             last_tag=row["last_tag"],
         )
 
-    def update_player_steam(self, player_id: int, name: Optional[str], avatar: Optional[str]) -> dict:
+    def update_player_steam(self, player_id: int, name: Optional[str], avatar: Optional[str],
+                            *, profile_ts: Optional[int] = None) -> dict:
         """Сохранить ник/аватарку Steam аккаунта игрока; вернуть изменения относительно прошлых значений.
 
         Первое заполнение (раньше значения не было) изменением не считается. Пустые значения
@@ -409,11 +513,12 @@ class Storage:
         из другого чата изменений уже не увидит — вызывающий опрашивает аккаунт один раз.
         """
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                f"SELECT account_id, steam_name, steam_avatar FROM accounts WHERE account_id = {self._ACCOUNT_OF}",
+                f"SELECT account_id, steam_name, steam_avatar, profile_ts FROM accounts WHERE account_id = {self._ACCOUNT_OF}",
                 (player_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (profile_ts is not None and row["profile_ts"] is not None and row["profile_ts"] > profile_ts):
                 return {}
             old_name, old_avatar = row["steam_name"], row["steam_avatar"]
             changes: dict = {}
@@ -437,9 +542,12 @@ class Storage:
         created_ts: int,
     ) -> Player:
         """Добавить игрока в чат. Аккаунт, который уже отслеживает другой чат, приходит со всей своей историей."""
-        if self.nick_taken(chat_id, display_name):  # «Вася» и «вася» — один ник: команды находят игрока без учёта регистра
-            raise ValueError(f"Ник «{display_name}» в этом чате уже занят (регистр не важен) — выберите другой.")
         with self._conn() as conn:
+            # Проверка и добавление должны быть одной операцией и для кириллических ников (SQLite NOCASE — ASCII).
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT display_name FROM players WHERE chat_id = ?", (chat_id,))
+            if any(r[0].lower() == display_name.strip().lower() for r in existing):
+                raise ValueError(f"Ник «{display_name}» в этом чате уже занят (регистр не важен) — выберите другой.")
             try:
                 cur = conn.execute(
                     "INSERT INTO players (chat_id, account_id, display_name, anchor_mmr, anchor_ts, created_ts) "
@@ -497,10 +605,11 @@ class Storage:
         return [self._player_from_row(r) for r in rows]
 
     def user_chats(self, user_id: int) -> list[int]:
-        """Чаты, где Telegram-аккаунт привязан к игроку (/me), — по возрастанию ID."""
+        """Активные разрешённые чаты с привязкой игрока (/me), по возрастанию ID."""
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT chat_id FROM players WHERE tg_user_id = ? ORDER BY chat_id", (user_id,)
+                "SELECT DISTINCT c.chat_id FROM players p JOIN chats c ON c.chat_id = p.chat_id "
+                f"WHERE p.tg_user_id = ? AND c.active = 1{self._scope} ORDER BY c.chat_id", (user_id, *self._scope_ids)
             ).fetchall()
         return [r["chat_id"] for r in rows]
 
@@ -545,12 +654,12 @@ class Storage:
     def set_player_anchor(self, player_id: int, anchor_mmr: int, anchor_ts: int) -> None:
         """Задать MMR игрока на момент anchor_ts: запись добавляется в журнал правок, прежние остаются."""
         with self._conn() as conn:
-            if conn.execute("SELECT 1 FROM players WHERE id = ?", (player_id,)).fetchone() is None:
-                return
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE players SET anchor_mmr = ?, anchor_ts = ?, rev = rev + 1 WHERE id = ?",
                 (anchor_mmr, anchor_ts, player_id),
             )
+            if not updated.rowcount:
+                return
             conn.execute("INSERT INTO mmr_anchors (player_id, ts, mmr) VALUES (?, ?, ?)", (player_id, anchor_ts, anchor_mmr))
 
     def get_anchors(self, player_id: int) -> list[tuple[int, int]]:
@@ -581,15 +690,12 @@ class Storage:
         """
         with self._conn() as conn:
             conn.execute(
-                "UPDATE accounts SET last_rank_tier = ?, last_leaderboard_rank = ?, profile_ts = ? "
-                f"WHERE account_id = {self._ACCOUNT_OF}",
-                (rank_tier, leaderboard_rank, profile_ts, player_id),
+                # Опрашивать профиль могут и команда, и фоновая проверка Steam. Запоздалый ответ не новее.
+                "UPDATE accounts SET last_rank_tier = ?, last_leaderboard_rank = ?, profile_ts = ?, "
+                f"fh_unavailable = COALESCE(?, fh_unavailable) WHERE account_id = {self._ACCOUNT_OF} "
+                "AND (profile_ts IS NULL OR profile_ts <= ?)",
+                (rank_tier, leaderboard_rank, profile_ts, fh_unavailable, player_id, profile_ts),
             )
-            if fh_unavailable is not None:
-                conn.execute(
-                    f"UPDATE accounts SET fh_unavailable = ? WHERE account_id = {self._ACCOUNT_OF}",
-                    (1 if fh_unavailable else 0, player_id),
-                )
 
     def touch_player(self, player_id: int, updated_ts: int, deep: bool = False) -> None:
         """Отметить успешную сверку матчей аккаунта (deep — сверяли глубоко, списком на 200 матчей)."""
@@ -627,11 +733,21 @@ class Storage:
         # Уже известный матч трогаем, только если пришло что-то новое для пустого поля: пустая запись не двигает data_ver.
         fills_something = " OR ".join(f"({f} IS NULL AND excluded.{f} IS NOT NULL)" for f in self._FILL_FIELDS)
         with self._conn() as conn:
+            # Читаем только нужные id, а не всю историю на каждом опросе. Блокировка до SELECT исключает
+            # двойной подсчёт новых матчей при двух одновременных вставках одного аккаунта.
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT account_id FROM players WHERE id = ?", (player_id,)).fetchone()
             if row is None:
                 return 0
             account_id = row["account_id"]
-            known = {r[0] for r in conn.execute("SELECT match_id FROM matches WHERE account_id = ?", (account_id,))}
+            ids = list(dict.fromkeys(m["match_id"] for m in matches))
+            known = set()
+            for i in range(0, len(ids), 900):
+                chunk = ids[i:i + 900]
+                marks = ",".join("?" * len(chunk))
+                known.update(r[0] for r in conn.execute(
+                    f"SELECT match_id FROM matches WHERE account_id = ? AND match_id IN ({marks})", (account_id, *chunk)
+                ))
             rows = [
                 (
                     account_id,
@@ -651,7 +767,7 @@ class Storage:
                 f"ON CONFLICT(account_id, match_id) DO UPDATE SET {fill} WHERE {fills_something}",
                 rows,
             )
-            new_ids = sorted({m["match_id"] for m in matches} - known)
+            new_ids = sorted(set(ids) - known)
             self._save_lineups(conn, [(m["match_id"], m["lineup"]) for m in matches if m.get("lineup")])
             if new_ids:
                 watchers = [r[0] for r in conn.execute("SELECT id FROM players WHERE account_id = ?", (account_id,))]
@@ -724,6 +840,11 @@ class Storage:
         "plus_xp",
     )
 
+    @classmethod
+    def has_match_details(cls, details: Optional[dict]) -> bool:
+        """Есть ли персональная статистика для записи. Имя/слот или пустой инвентарь её не заменяют."""
+        return bool(details and (details.get("benchmarks") or any(details.get(k) is not None for k in cls._DETAIL_FIELDS)))
+
     def update_match_details(self, player_id: int, match_id: int, details: dict, perf_score) -> None:
         """Записать обогащённые пер-матч поля + perf_score + benchmarks(JSON), пометить enriched=1.
 
@@ -735,12 +856,14 @@ class Storage:
         params = [details.get(field) for field in fields]
         params += [perf_score, bench_json, player_id, match_id]
         with self._conn() as conn:
-            self._save_lineups(conn, [(match_id, details.get("lineup"))])
-            conn.execute(
-                f"UPDATE matches SET {assignments}, perf_score = ?, bench_json = ?, enriched = 1 "
+            updated = conn.execute(
+                f"UPDATE matches SET {assignments}, perf_score = COALESCE(?, perf_score), "
+                "bench_json = COALESCE(NULLIF(?, '{}'), bench_json, '{}'), enriched = 1 "
                 f"WHERE account_id = {self._ACCOUNT_OF} AND match_id = ?",
                 params,
             )
+            if updated.rowcount:
+                self._save_lineups(conn, [(match_id, details.get("lineup"))])
 
     def update_match_stratz(self, player_id: int, match_id: int, info: dict) -> None:
         """Записать данные Stratz: позиция/роль/лейн/IMP + дозаполнить пустые числовые поля.
@@ -748,6 +871,12 @@ class Storage:
         Опыт Dota Plus: точный ответ всегда записывается (и снимает пометку «оценка»); нет его — берём опыт из прошлой
         игры на этом же герое с пометкой plus_est = 1 (значок тира не пропадает, а точный ответ потом его заменит).
         """
+        self.apply_stratz_batch(player_id, {match_id: info}, [], 0)
+
+    def apply_stratz_batch(self, player_id: int, updates: dict[int, dict], missed: list[int], now: int) -> None:
+        """Один короткий коммит для пакета Stratz и его повторов. Сеть до открытия транзакции, не под блокировкой."""
+        if not updates and not missed:
+            return
         fields = tuple(f for f in self._DETAIL_FIELDS + ("party_size",) if f != "plus_xp")
         guess = f"COALESCE({PLUS_ESTIMATE_SQL}, plus_xp)"
         plus = (
@@ -757,17 +886,25 @@ class Storage:
             f"WHEN plus_est = 1 OR plus_xp IS NULL THEN {guess} IS NOT NULL ELSE plus_est END"
         ).replace("?1", ":plus")
         names = ["position", "role", "lane", "imp", *fields]
-        params = {f"v{i}": info.get(f) for i, f in enumerate(names)}
-        params.update(plus=info.get("plus_xp"), player=player_id, match=match_id)
-        head = ", ".join(f"{f} = :v{i}" for i, f in enumerate(names[:4]))
+        params = []
+        for match_id, info in updates.items():
+            values = {f"v{i}": info.get(f) for i, f in enumerate(names)}
+            values.update(plus=info.get("plus_xp"), player=player_id, match=match_id)
+            params.append(values)
+        # Частичный ответ (например, догрузка опыта Dota Plus) не должен стирать уже известную роль/IMP.
+        head = ", ".join(f"{f} = COALESCE(:v{i}, {f})" for i, f in enumerate(names[:4]))
         fill = ", ".join(f"{f} = COALESCE({f}, :v{i + 4})" for i, f in enumerate(fields))
         with self._conn() as conn:
-            self._save_lineups(conn, [(match_id, info.get("lineup"))])
-            conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM players WHERE id = ?", (player_id,)).fetchone() is None:
+                return  # игрока успели удалить, пока ждали Stratz
+            self._save_lineups(conn, [(mid, data.get("lineup")) for mid, data in updates.items()])
+            conn.executemany(
                 f"UPDATE matches SET {head}, stratz_done = 1, {fill}, {plus} "
-                f"WHERE account_id = (SELECT account_id FROM players WHERE id = :player) AND match_id = :match",
+                "WHERE account_id = (SELECT account_id FROM players WHERE id = :player) AND match_id = :match",
                 params,
             )
+            self._record_stratz_misses(conn, player_id, missed, now)
 
     # Свежий матч без точного опыта Dota Plus переспрашиваем у Stratz несколько раз (опыт часто приходит позже
     # остальной статистики); старые и после PLUS_RETRIES попыток — не трогаем: запросы к Stratz ограничены.
@@ -799,21 +936,27 @@ class Storage:
 
     def mark_stratz_miss(self, player_id: int, match_ids: list[int], now: int = 0) -> None:
         """Stratz не вернул матч — копим попытки и откладываем следующую с растущей паузой."""
+        if not match_ids:
+            return
         with self._conn() as conn:
-            for mid in match_ids:
-                row = conn.execute(
-                    f"SELECT stratz_tries FROM matches WHERE account_id = {self._ACCOUNT_OF} AND match_id = ?",
-                    (player_id, mid),
-                ).fetchone()
-                if row is None:
-                    continue
-                tries = row["stratz_tries"]
-                delay = self.STRATZ_BACKOFF[min(tries, len(self.STRATZ_BACKOFF) - 1)]
-                conn.execute(
-                    "UPDATE matches SET stratz_tries = stratz_tries + 1, stratz_next_ts = ? "
-                    f"WHERE account_id = {self._ACCOUNT_OF} AND match_id = ?",
-                    (now + delay, player_id, mid),
-                )
+            conn.execute("BEGIN IMMEDIATE")
+            self._record_stratz_misses(conn, player_id, match_ids, now)
+
+    def _record_stratz_misses(self, conn: sqlite3.Connection, player_id: int, match_ids: list[int], now: int) -> None:
+        for mid in match_ids:
+            row = conn.execute(
+                f"SELECT stratz_tries FROM matches WHERE account_id = {self._ACCOUNT_OF} AND match_id = ?",
+                (player_id, mid),
+            ).fetchone()
+            if row is None:
+                continue
+            tries = row["stratz_tries"]
+            delay = self.STRATZ_BACKOFF[min(tries, len(self.STRATZ_BACKOFF) - 1)]
+            conn.execute(
+                "UPDATE matches SET stratz_tries = stratz_tries + 1, stratz_next_ts = ? "
+                f"WHERE account_id = {self._ACCOUNT_OF} AND match_id = ?",
+                (now + delay, player_id, mid),
+            )
 
     def get_unenriched_match_ids(
         self, player_id: int, since_ts: int, limit: int, max_tries: int = 3
@@ -868,6 +1011,7 @@ class Storage:
         она общая для всех чатов, где аккаунт отслеживается.
         """
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")  # два одновременных переключения последовательно читают актуальное значение
             row = conn.execute(
                 f"SELECT double_down FROM matches WHERE account_id = {self._ACCOUNT_OF} AND match_id = ?",
                 (player_id, match_id),
@@ -893,20 +1037,20 @@ class Storage:
     # Матчи аккаунтов, которые отслеживает хотя бы один активный чат (аккаунт в двух чатах считается один раз).
     _ACTIVE_MATCHES = (
         "FROM matches m WHERE EXISTS (SELECT 1 FROM players p JOIN chats c ON c.chat_id = p.chat_id "
-        "WHERE p.account_id = m.account_id AND c.active = 1) AND "
+        "WHERE p.account_id = m.account_id AND c.active = 1{scope}) AND "
     )
 
     def backlog_counts(self, enrich_since: int, enrich_max_tries: int = 3, stratz_max_tries: int = 8) -> dict:
         """Размер очередей фоновой догрузки по аккаунтам активных чатов: детали матчей (OpenDota) и данные Stratz."""
-        base = self._ACTIVE_MATCHES
+        base = self._ACTIVE_MATCHES.format(scope=self._scope)
         with self._conn() as conn:
             details = conn.execute(
                 f"SELECT COUNT(*) {base}m.enriched = 0 AND m.enrich_tries < ? AND m.start_time >= ?",
-                (enrich_max_tries, enrich_since),
+                (*self._scope_ids, enrich_max_tries, enrich_since),
             ).fetchone()[0]
             stratz = conn.execute(
                 f"SELECT COUNT(*) {base}(m.stratz_done = 0 OR m.party_size IS NULL) AND m.stratz_tries < ?",
-                (stratz_max_tries,),
+                (*self._scope_ids, stratz_max_tries),
             ).fetchone()[0]
         return {"details": details, "stratz": stratz}
 
@@ -915,7 +1059,7 @@ class Storage:
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT a.updated_ts FROM players p JOIN chats c ON c.chat_id = p.chat_id "
-                "JOIN accounts a ON a.account_id = p.account_id WHERE c.active = 1"
+                f"JOIN accounts a ON a.account_id = p.account_id WHERE c.active = 1{self._scope}", self._scope_ids,
             ).fetchall()
         return [r["updated_ts"] for r in rows]
 
@@ -945,7 +1089,9 @@ class Storage:
             conn.executemany(
                 "INSERT INTO match_lineups (match_id, radiant, dire) VALUES (?, ?, ?) "
                 "ON CONFLICT(match_id) DO UPDATE SET radiant = excluded.radiant, dire = excluded.dire "
-                "WHERE length(excluded.radiant) + length(excluded.dire) > length(radiant) + length(dire)",
+                # Число героев определяют запятые, а не длина id: 3 героя с трёхзначными id не полнее пяти.
+                "WHERE length(excluded.radiant || excluded.dire) - length(replace(excluded.radiant || excluded.dire, ',', '')) "
+                "> length(radiant || dire) - length(replace(radiant || dire, ',', ''))",
                 rows,
             )
 
@@ -1006,6 +1152,21 @@ class Storage:
             params += list(keep)
         with self._conn() as conn:
             conn.execute(query, params)
+
+    def finish_notice_scan(self, player_id: int, since_ts: int, handled: list[int]) -> None:
+        """Убрать только обработанные и старые матчи. Новые, появившиеся между чтением и очисткой, ждут опроса."""
+        with self._conn() as conn:
+            # Начинаем с небольшой очереди, не сканируем всю историю. Возраст — от конца игры, как при чтении.
+            conn.execute(
+                "DELETE FROM pending_notices WHERE player_id = ? AND EXISTS ("
+                "SELECT 1 FROM matches m JOIN players p ON p.account_id = m.account_id "
+                "WHERE p.id = pending_notices.player_id AND m.match_id = pending_notices.match_id "
+                "AND m.start_time + COALESCE(m.duration, 0) < ?)",
+                (player_id, since_ts),
+            )
+            if handled:
+                conn.executemany("DELETE FROM pending_notices WHERE player_id = ? AND match_id = ?",
+                                 [(player_id, mid) for mid in handled])
 
     def mark_notified_matches(self, pairs: list[tuple[int, int]]) -> None:
         """Снять с очереди оповещения конкретные матчи: [(player_id, match_id)]."""
@@ -1068,6 +1229,7 @@ class Storage:
     def start_season(self, chat_id: int, now: int, length_days: int, renew: bool = True) -> Optional[Season]:
         """Начать сезон. None — в чате уже идёт сезон (он один)."""
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM seasons WHERE chat_id = ? AND end_ts IS NULL", (chat_id,)).fetchone():
                 return None
             return self._insert_season(conn, chat_id, now, length_days, renew)
@@ -1108,7 +1270,8 @@ class Storage:
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT s.* FROM seasons s JOIN chats c ON c.chat_id = s.chat_id "
-                "WHERE s.end_ts IS NULL AND s.planned_end_ts <= ? AND c.active = 1 ORDER BY s.id", (now,)
+                f"WHERE s.end_ts IS NULL AND s.planned_end_ts <= ? AND c.active = 1{self._scope} ORDER BY s.id",
+                (now, *self._scope_ids),
             ).fetchall()
         return [self._season_from_row(r) for r in rows]
 
@@ -1158,6 +1321,7 @@ class Storage:
     def close_gathers(self, chat_id: int) -> list[Gather]:
         """Закрыть все открытые сборы чата → они же (нужен message_id, чтобы убрать кнопки)."""
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute("SELECT * FROM gather_calls WHERE chat_id = ? AND closed = 0", (chat_id,)).fetchall()
             conn.execute("UPDATE gather_calls SET closed = 1 WHERE chat_id = ? AND closed = 0", (chat_id,))
         return [self._gather_from_row(r) for r in rows]
@@ -1165,6 +1329,9 @@ class Storage:
     def vote_gather(self, call_id: int, user_id: int, name: str, choice: str, now: int) -> Optional[str]:
         """Ответ участника: тот же ответ повторно снимает голос (→ None), другой — меняет. → итоговый ответ."""
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM gather_calls WHERE id = ? AND closed = 0", (call_id,)).fetchone():
+                return None  # кнопка могла устареть между проверкой в Telegram и записью
             row = conn.execute(
                 "SELECT choice FROM gather_votes WHERE call_id = ? AND user_id = ?", (call_id, user_id)
             ).fetchone()
@@ -1199,19 +1366,25 @@ class Storage:
             row = conn.execute(self._VERSION_OF, (player_id,)).fetchone()
         return row["data_ver"] + row["rev"] if row else 0
 
+    def _cached_history(self, version: sqlite3.Row) -> Optional[_History]:
+        account = version["account_id"]
+        with self._matches_cache_lock:
+            cached = self._matches_cache.get(account)
+            if cached is None or cached.version != version["data_ver"]:
+                return None
+            self._matches_cache.move_to_end(account)
+            return cached
+
     def _warm_matches(self, player_id: int, since_ts: Optional[int]) -> Optional[list[dict]]:
         """Матчи из кэша, если он тёплый и актуален; иначе None (тогда дешевле лёгкий запрос, чем грузить всю историю)."""
         with self._conn() as conn:
             row = conn.execute(self._VERSION_OF, (player_id,)).fetchone()
         if row is None:
             return []
-        with self._matches_cache_lock:
-            cached = self._matches_cache.get(row["account_id"])
-            if cached is None or cached[0] != row["data_ver"]:
-                return None
-            self._matches_cache.move_to_end(row["account_id"])
-        _, rows, starts = cached
-        return rows if since_ts is None else rows[bisect_left(starts, since_ts):]
+        cached = self._cached_history(row)
+        if cached is None:
+            return None
+        return cached.rows if since_ts is None else cached.rows[bisect_left(cached.starts, since_ts):]
 
     def _light_matches(self, player_id: int, columns: tuple, since_ts: Optional[int]) -> list[dict]:
         warm = self._warm_matches(player_id, since_ts)
@@ -1248,20 +1421,37 @@ class Storage:
             if row is None:
                 return []
             account_id, version = row["account_id"], row["data_ver"]  # версию читаем до строк: гонка даст лишь перезагрузку
-            with self._matches_cache_lock:
-                cached = self._matches_cache.get(account_id)
-                if cached is not None and cached[0] == version:
-                    self._matches_cache.move_to_end(account_id)
-                else:
-                    cached = None
+            cached = self._cached_history(row)
             if cached is None:
                 rows = [dict(r) for r in conn.execute(
-                    "SELECT * FROM matches WHERE account_id = ? ORDER BY start_time", (account_id,)
+                    "SELECT * FROM matches WHERE account_id = ? ORDER BY start_time, rowid", (account_id,)
                 ).fetchall()]
-                cached = (version, rows, [r["start_time"] for r in rows])
+                cached = _History(version, rows, [r["start_time"] for r in rows],
+                                  [r for r in reversed(rows) if r["lobby_type"] == 7])
                 self._remember_matches(account_id, cached)
-        _, rows, starts = cached
-        return list(rows) if since_ts is None else rows[bisect_left(starts, since_ts):]
+        return list(cached.rows) if since_ts is None else cached.rows[bisect_left(cached.starts, since_ts):]
+
+    def get_ranked_page(self, player_id: int, offset: int, size: int) -> tuple[list[dict], int, int]:
+        """Из актуального кэша — один срез; при холодном старте — только нужная страница в одном снимке БД."""
+        if size <= 0:
+            raise ValueError("Размер страницы должен быть положительным")
+        where = " FROM matches WHERE account_id = ? AND lobby_type = 7"
+        with self._conn() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(self._VERSION_OF, (player_id,)).fetchone()
+            if row is None:
+                return [], 0, 0
+            cached = self._cached_history(row)
+            account_id = row["account_id"]
+            total = (len(cached.ranked) if cached is not None else
+                     conn.execute("SELECT COUNT(*)" + where, (account_id,)).fetchone()[0])
+            offset = min(max(offset, 0), max((total - 1) // size * size, 0))
+            if cached is not None:
+                return [dict(m) for m in cached.ranked[offset:offset + size]], offset, total
+            # Индекс (account_id, start_time) уже содержит rowid; не сортируем заново весь OFFSET в SQLite.
+            rows = conn.execute("SELECT *" + where + " ORDER BY start_time DESC, rowid DESC LIMIT ? OFFSET ?",
+                                (account_id, size, offset)).fetchall()
+        return [dict(row) for row in rows], offset, total
 
     def get_chat_matches(self, chat_id: int, since_ts: Optional[int] = None, limit: int = 10, offset: int = 0) -> list[dict]:
         """Уникальные матчи участников чата, от новых к старым."""
@@ -1281,29 +1471,37 @@ class Storage:
 
     @staticmethod
     def _known_times(build: dict) -> int:
-        times = list(build.get("item_times") or []) + [build.get("shard_time"), build.get("scepter_time")]
-        return sum(isinstance(t, (int, float)) and not isinstance(t, bool) for t in times)
+        times = list(build.get("item_times") or []) + list(build.get("bear_item_times") or [])
+        return sum(_purchase_time(t) for t in [*times, build.get("shard_time"), build.get("scepter_time")])
 
     def save_build(self, account_id: int, match_id: int, build: dict) -> None:
-        """Сохранить билд игрока в матче. Билд с большим числом известных времён заменяет прежний, беднее — нет."""
-        if not build or not build.get("items"):
+        """Объединить совместимые данные источников. При разных предметах оставить более полный билд."""
+        if not _valid_build(build):
             return
         keep = {k: build.get(k) for k in ("items", "item_times", "neutral_item", "shard", "shard_time",
                                            "scepter", "scepter_time")}
+        for key in ("item_slots", "bear_item_slots", "bear_neutral"):
+            if build.get(key):
+                keep[key] = build[key]
         if build.get("talents"):  # дерево талантов (talents.talent_tree) — только если известно
             keep["talents"] = build["talents"]
         if build.get("bear_items"):  # инвентарь медведя Лон Друида
             keep.update({k: build.get(k) for k in ("bear_items", "bear_item_times", "bear_neutral")})
         with self._conn() as conn:
+            # Карточка и фоновое обновление одного матча могут прийти одновременно.
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT build FROM match_builds WHERE account_id = ? AND match_id = ?",
                                (account_id, match_id)).fetchone()
-            if row is not None:
-                try:
-                    old = json.loads(row["build"])
-                    if self._known_times(old) >= self._known_times(keep) and (old.get("talents") or not keep.get("talents")):
-                        return
-                except (ValueError, TypeError):
-                    pass
+            old = _decode_build(row["build"]) if row is not None else None
+            if old:
+                if self._known_times(old) >= self._known_times(keep):
+                    keep, other = dict(old), keep
+                else:
+                    other = old
+                if keep["items"] == other["items"]:
+                    fill_build_gaps(keep, other)
+                if old == keep:
+                    return
             conn.execute("INSERT INTO match_builds (account_id, match_id, build) VALUES (?, ?, ?) "
                          "ON CONFLICT(account_id, match_id) DO UPDATE SET build = excluded.build",
                          (account_id, match_id, json.dumps(keep, ensure_ascii=False)))
@@ -1320,20 +1518,22 @@ class Storage:
                     f"SELECT match_id, build FROM match_builds WHERE account_id = ? "
                     f"AND match_id IN ({','.join('?' * len(ids))})", (account_id, *ids)).fetchall()
                 for row in rows:
-                    try:
-                        result[row["match_id"]] = json.loads(row["build"])
-                    except (ValueError, TypeError):
-                        continue
+                    build = _decode_build(row["build"])
+                    if build is not None:
+                        result[row["match_id"]] = build
         return result
 
     def get_build(self, account_id: int, match_id: int) -> Optional[dict]:
         return self.get_builds(account_id, [match_id]).get(match_id)
 
-    def _remember_matches(self, account_id: int, entry: tuple) -> None:
+    def _remember_matches(self, account_id: int, entry: _History) -> None:
         with self._matches_cache_lock:
+            if not entry.rows or len(entry.rows) > self.MATCH_CACHE_ROWS:
+                self._matches_cache.pop(account_id, None)
+                return
             self._matches_cache[account_id] = entry
             self._matches_cache.move_to_end(account_id)
-            total = sum(len(v[1]) for v in self._matches_cache.values())
+            total = sum(len(v.rows) for v in self._matches_cache.values())
             while total > self.MATCH_CACHE_ROWS and len(self._matches_cache) > 1:
                 _, dropped = self._matches_cache.popitem(last=False)
-                total -= len(dropped[1])
+                total -= len(dropped.rows)

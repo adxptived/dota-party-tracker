@@ -1039,25 +1039,15 @@ def tz_label(tz_name: str) -> str:
 
 
 def render_settings(chat) -> str:
-    def state(flag: bool, on: str = "включены", off: str = "выключены") -> str:
-        return on if flag else off
-
+    """Состояния всех остальных флагов уже видны на кнопках."""
+    leaders = "включены" if chat.notify_leaders else "выключены"
+    group = "админы" if chat.admin_only else "все"
     return (
-        "⚙️ <b>Настройки чата</b>\n\n"
-        f"🎯 Шаг оценки MMR: <b>±{chat.mmr_step}</b> за ранкед-игру\n"
-        f"⏰ Ежедневная сводка: <b>{chat.digest_hour:02d}:00</b> — "
-        f"<b>{state(chat.notify_digest, 'включена', 'выключена')}</b> <i>(в дни без игр не приходит)</i>\n"
-        f"🌍 Часовой пояс: <b>{_esc(tz_label(chat.tz))}</b>\n"
-        f"🔔 Оповещения о смене ника/аватарки Steam: <b>{state(chat.notify_steam)}</b>\n"
-        f"🎮 Оповещения о конце матча: <b>{state(chat.notify_games)}</b>\n"
-        f"📅 Недельная сводка (понедельник): <b>{state(chat.notify_weekly, 'включена', 'выключена')}</b>\n"
-        f"🔄 Объявления о смене лидера соревнования: <b>{state(chat.notify_leaders)}</b>\n"
-        f"🖼 Отчёты: <b>{'текстом' if chat.prefer_text else 'картинками'}</b> <i>(рейтинг, матч, карточка игрока и др.; "
-        f"«📝 Текстом» под картинкой работает всегда)</i>\n"
-        f"🏷️ Теги участников с MMR: <b>{state(chat.tag_mmr)}</b> <i>(привязка: Пати → «Это я»)</i>\n"
-        f"🔒 Менять настройки и удалять игроков в группе: "
-        f"<b>{'только админы' if chat.admin_only else 'все участники'}</b>\n\n"
-        "<i>Часовой пояс влияет на «сегодня» и время сводки.</i>"
+        "⚙️ <b>Настройки чата</b>\n"
+        f"Шаг ±{chat.mmr_step} · сводка {chat.digest_hour:02d}:00 · {_esc(tz_label(chat.tz))}\n"
+        f"Отчёты: <b>{'текстом' if chat.prefer_text else 'картинками'}</b> · управление: {group}\n"
+        f"Уведомления о смене лидера соревнования: <b>{leaders}</b>\n"
+        f"Теги MMR: {'вкл' if chat.tag_mmr else 'выкл'} · ✓ включены · ○ выключены"
     )
 
 
@@ -1148,16 +1138,36 @@ def render_match_list_title(player_name: str, total: int, offset: int, shown: in
             "Выберите матч — покажу всю статистику игрока.")
 
 
+def _match_time(row, tz: str) -> str:
+    details = []
+    start = row.get("start_time")
+    if type(start) in (int, float) and start > 0:
+        try:
+            details.append(fmt_local(start, tz, "%d.%m %H:%M"))
+        except (ValueError, OSError, OverflowError):
+            pass
+    seconds = row.get("duration")
+    if type(seconds) in (int, float) and 0 <= seconds < 10**9:
+        details.append(f"{int(seconds) // 60} мин" if seconds >= 60 else f"{int(seconds)} с")
+    return " · ".join(details)
+
+
+def _match_kda(row) -> str:
+    return "/".join(str(v) if type(v) is int and 0 <= v < 10**6 else "–"
+                    for v in (row.get("kills"), row.get("deaths"), row.get("assists")))
+
+
 def render_match_card(view: dict, tz: str = "UTC") -> str:
     from mmrbot.stats import is_win
     player, row = view["player"], view["match"]
-    win = is_win(row["player_slot"], row["radiant_win"])
-    when = fmt_local(row["start_time"], tz, "%d.%m %H:%M")
-    duration = f" · {row['duration'] // 60} мин" if row.get("duration") else ""
+    outcome = "Результат неизвестен"
+    if type(row.get("player_slot")) is int and row.get("radiant_win") in (True, False):
+        outcome = "🏆 Победа" if is_win(row["player_slot"], row["radiant_win"]) else "💀 Поражение"
+    when = _match_time(row, tz)
     lines = [
-        f"🎮 <b>Матч {row['match_id']}</b> <i>{when}{duration}</i>",
-        f"{'🏆 Победа' if win else '💀 Поражение'} — {_b(player.display_name)} на {_b(hero_name(row.get('hero_id')))}",
-        f"⚔️ K/D/A: {row.get('kills', 0)}/{row.get('deaths', 0)}/{row.get('assists', 0)}",
+        f"🎮 <b>Матч {row['match_id']}</b>" + (f" <i>{when}</i>" if when else ""),
+        f"{outcome} — {_b(player.display_name)} на {_b(hero_name(row.get('hero_id')))}",
+        f"⚔️ K/D/A: {_match_kda(row)}",
     ]
     if row.get("position"):
         role = POSITION_NAMES.get(row["position"], f"Pos {row['position']}")
@@ -1208,7 +1218,7 @@ def _team_lines(players: list[dict], tracked: dict) -> list[str]:
         creeps = f" · 🌾 {p['last_hits']}/{p.get('denies') or 0}" if isinstance(p.get("last_hits"), int) else ""
         lines.append(
             f"{mark}{_b(name)} · {_esc(hero_name(p.get('hero_id')))} "
-            f"{p.get('kills') or 0}/{p.get('deaths') or 0}/{p.get('assists') or 0} · {pos} · IMP {_imp(p.get('imp'))}{creeps}"
+            f"{_match_kda(p)} · {pos} · IMP {_imp(p.get('imp'))}{creeps}"
         )
     return lines
 
@@ -1219,41 +1229,60 @@ def render_full_match(match: dict, tracked: dict, focus=None, tz: str = "UTC") -
     focus — account_id игрока, чья подробная карточка (GPM, урон…) идёт сверху; без него — только шапка.
     """
     from types import SimpleNamespace
-    players = match.get("players") or []
-    radiant = [p for p in players if p["is_radiant"]]
-    dire = [p for p in players if not p["is_radiant"]]
-    target = next((p for p in players if p.get("account_id") == focus), None)
+    players = [p for p in match.get("players") or [] if isinstance(p, dict)]
+    radiant = [p for p in players if p.get("is_radiant") is True]
+    dire = [p for p in players if p.get("is_radiant") is False]
+    unknown = [p for p in players if type(p.get("is_radiant")) is not bool]
+    target = next((p for p in players if focus is not None and p.get("account_id") == focus), None)
     if target is not None:
-        row = dict(target, match_id=match["match_id"], start_time=match.get("start_time") or 0,
+        side = target.get("is_radiant")
+        row = dict(target, match_id=match["match_id"], start_time=match.get("start_time"),
                    duration=match.get("duration"), radiant_win=match.get("radiant_win"),
-                   player_slot=0 if target["is_radiant"] else 128)
+                   player_slot=(0 if side else 128) if type(side) is bool else None)
         name = tracked.get(focus) or target.get("name") or "—"
         head = render_match_card({"player": SimpleNamespace(display_name=name), "match": row}, tz)
     else:
-        when = fmt_local(match.get("start_time") or 0, tz, "%d.%m %H:%M")
-        duration = f" · {match['duration'] // 60} мин" if match.get("duration") else ""
-        head = (
-            f"🎮 <b>Матч {match['match_id']}</b> <i>{when}{duration}</i>\n"
-            f'🔗 <a href="{dotabuff_match_url(match["match_id"])}">Матч на Dotabuff</a>'
-        )
-    winner = "Radiant" if match.get("radiant_win") else "Dire"
-    lines = [head, "", f"🏆 Победитель: {winner}", "🌕 <b>Radiant</b>"]
-    lines += _team_lines(radiant, tracked)
-    lines += ["🌑 <b>Dire</b>"] + _team_lines(dire, tracked)
+        when = _match_time(match, tz)
+        head = f"🎮 <b>Матч {match['match_id']}</b>" + (f" <i>{when}</i>" if when else "")
+        head += f'\n🔗 <a href="{dotabuff_match_url(match["match_id"])}">Матч на Dotabuff</a>'
+    lines = [head, ""]
+    if match.get("radiant_win") in (True, False):
+        lines.append("🏆 Победитель: " + ("Radiant" if match["radiant_win"] else "Dire"))
+    for title, team in (("🌕 <b>Radiant</b>", radiant), ("🌑 <b>Dire</b>", dire),
+                        ("<b>Сторона неизвестна</b>", unknown)):
+        if team:
+            lines += [title, *_team_lines(team, tracked)]
     return "\n".join(lines)
 
 
 def render_match_caption(match: dict, tracked: dict, focus=None, tz: str = "UTC") -> str:
-    """Короткая подпись под картинкой матча: исход фокус-игрока (или победившая сторона) + шапка матча."""
-    when = fmt_local(match.get("start_time") or 0, tz, "%d.%m %H:%M")
-    duration = f" · {match['duration'] // 60} мин" if match.get("duration") else ""
-    head = f"🎮 <b>Матч {match['match_id']}</b> <i>{when}{duration}</i>"
-    me = next((p for p in match.get("players") or [] if focus is not None and p.get("account_id") == focus), None)
+    """Две строки под первым фото. Пропуски в матче не означают поражение или нулевые K/D/A."""
+    when = _match_time(match, tz)
+    match_id = str(match.get("match_id") or "")[:24]
+    head = _b(f"Матч {match_id}".rstrip()) + (f" {when}" if when else "")
+
+    winner = match.get("radiant_win")
+    known = winner in (True, False)
+    players = match.get("players")
+    rows = players if isinstance(players, (list, tuple)) else ()
+    me = next((p for p in rows if isinstance(p, dict) and focus is not None and p.get("account_id") == focus), None)
     if me is None:
-        winner = "Radiant" if match.get("radiant_win") else "Dire"
-        return f"{head}\n🏆 Победитель: {winner}"
-    won = bool(me.get("is_radiant")) == bool(match.get("radiant_win"))
-    name = tracked.get(focus) or me.get("name") or "—"
-    kda = f"{me.get('kills') or 0}/{me.get('deaths') or 0}/{me.get('assists') or 0}"
-    result = "🏆 Победа" if won else "💀 Поражение"
-    return f"{result} — {_b(name)} на {_b(hero_name(me.get('hero_id')))} · {kda}\n{head}"
+        if not known:
+            return head
+        return f"{head}\nПобедитель: {'Radiant' if winner else 'Dire'}"
+
+    side = me.get("is_radiant")
+    prefix = ""
+    if known and side in (True, False):
+        prefix = "Победа · " if side == winner else "Поражение · "
+    elif known:
+        prefix = "Победа Radiant · " if winner else "Победа Dire · "
+    name = str(tracked.get(focus) or me.get("name") or "—")
+    player = _b(" ".join(name.split())[:96] or "—")
+    hero = me.get("hero_id")
+    if type(hero) is int and hero > 0:
+        player += " на " + _b(hero_name(hero))
+    kda = _match_kda(me)
+    if kda != "–/–/–":
+        player += " · " + kda
+    return f"{prefix}{player}\n{head}"
